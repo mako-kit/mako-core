@@ -8,7 +8,7 @@ use reqwest::Method;
 use serde_json::{json, Map, Value};
 
 use crate::taskmemo::detailbook::DetailKind;
-use crate::tool::{Tool, ToolConfig, ToolError, ToolOutput, ToolSpec};
+use crate::tools::{Tool, ToolConfig, ToolError, ToolOutput, ToolSpec};
 
 pub struct HttpRequestTool {
     spec: ToolSpec,

@@ -4,24 +4,27 @@
 //! survive a crash is first appended to the TaskLine (and fsynced); raw tool
 //! output is stored in the DetailBook and referenced from the journal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 use uuid::Uuid;
 
 use crate::event::{Decision, Event, EventEnvelope, RunStatus};
-use crate::model::{Message, ModelClient, ModelReply};
+use crate::model::{ContentBlock, ImageSource, Message, ModelClient, ModelReply};
 use crate::taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 use crate::taskmemo::envelope::{export_taskmemo, load_taskmemo, Envelope, EnvelopeError};
 use crate::taskmemo::taskline::{
     FsTaskLine, Journaled, TaskEvent, TaskLine, TaskLineError, TaskLineWarning, TaskView,
 };
-use crate::tool::{ToolConfig, ToolOutput, ToolRegistry, ToolSpec};
+use crate::taskmemo::{ImageError, LoadError, TaskInput};
+use crate::tools::{ToolConfig, ToolOutput, ToolRegistry, ToolSpec};
 
 /// Maximum amount of a tool result placed in the model view. The full result
 /// remains in the DetailBook (D3).
@@ -95,7 +98,7 @@ pub enum EngineError {
     #[error("task has an unfinished run {0}; call resume() instead")]
     UnfinishedRun(String),
 
-    #[error("task already has a goal; create a new task directory for a new goal")]
+    #[error("submit is only for the first run; use continue_task() for another goal")]
     TaskAlreadyStarted,
 
     #[error("task is not resumable in status {0:?}")]
@@ -109,6 +112,12 @@ pub enum EngineError {
 
     #[error("goal must not be empty")]
     InvalidGoal,
+
+    #[error("image error: {0}")]
+    Image(#[from] ImageError),
+
+    #[error("journal image error: {0}")]
+    Load(#[from] LoadError),
 }
 
 /// Public engine handle. It is cheap to clone: all durable state is shared
@@ -283,7 +292,45 @@ impl Engine {
     /// Start a new run. A task with an unfinished run must be resumed rather
     /// than submitted again, which keeps pending calls and turn budgets sane.
     pub async fn submit(&self, goal: String) -> Result<(RunHandle, EventStream), EngineError> {
-        if goal.trim().is_empty() {
+        self.start_run(TaskInput::text(goal), StartMode::Submit)
+            .await
+    }
+
+    /// Start a new run with text and optional images.
+    ///
+    /// Host images may be remote URLs or bare inline base64. Inline payloads
+    /// are stored in the DetailBook and normalized to `Blob` references before
+    /// the journal append, so base64 never reaches the TaskLine.
+    pub async fn submit_input(
+        &self,
+        input: TaskInput,
+    ) -> Result<(RunHandle, EventStream), EngineError> {
+        self.start_run(input, StartMode::Submit).await
+    }
+
+    /// Append a new goal after the previous run has reached a terminal state.
+    pub async fn continue_task(
+        &self,
+        goal: String,
+    ) -> Result<(RunHandle, EventStream), EngineError> {
+        self.start_run(TaskInput::text(goal), StartMode::Continue)
+            .await
+    }
+
+    /// Continue with text and optional images, reusing the same TaskMemo.
+    pub async fn continue_task_input(
+        &self,
+        input: TaskInput,
+    ) -> Result<(RunHandle, EventStream), EngineError> {
+        self.start_run(input, StartMode::Continue).await
+    }
+
+    async fn start_run(
+        &self,
+        input: TaskInput,
+        mode: StartMode,
+    ) -> Result<(RunHandle, EventStream), EngineError> {
+        if input.goal.trim().is_empty() {
             return Err(EngineError::InvalidGoal);
         }
 
@@ -292,32 +339,45 @@ impl Engine {
             return Err(EngineError::RunAlreadyActive(run_id.clone()));
         }
 
-        let run_id = Uuid::new_v4().to_string();
-        let mut taskline = lock(&self.inner.taskline);
-        let entries = taskline.replay()?;
+        let entries = lock(&self.inner.taskline).replay()?;
         let view = TaskView::from_journal(&entries);
-        if view.status == RunStatus::Running {
-            let unfinished = entries
-                .iter()
-                .rev()
-                .find_map(|entry| match &entry.event {
-                    TaskEvent::RunStarted { run_id, .. } => Some(run_id.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            return Err(EngineError::UnfinishedRun(unfinished));
+        match mode {
+            StartMode::Submit => {
+                if view.status == RunStatus::Running {
+                    let unfinished = latest_run_id(&entries).unwrap_or_default();
+                    return Err(EngineError::UnfinishedRun(unfinished));
+                }
+                if !entries.is_empty() {
+                    return Err(EngineError::TaskAlreadyStarted);
+                }
+            }
+            StartMode::Continue => {
+                if entries.is_empty() {
+                    return Err(EngineError::NoRun);
+                }
+                if view.status == RunStatus::Running {
+                    let unfinished = latest_run_id(&entries).unwrap_or_default();
+                    return Err(EngineError::UnfinishedRun(unfinished));
+                }
+                if !view.status.is_terminal() {
+                    return Err(EngineError::NoRun);
+                }
+                hydrate(&self.inner, &entries, &HashSet::new())?;
+            }
         }
-        if !entries.is_empty() {
-            return Err(EngineError::TaskAlreadyStarted);
-        }
+
+        let run_id = Uuid::new_v4().to_string();
         let run_number = entries
             .iter()
             .filter(|entry| matches!(&entry.event, TaskEvent::RunStarted { .. }))
             .count() as u32
             + 1;
+        let images = self.inner.normalize_host_images(input.images)?;
+        let mut taskline = lock(&self.inner.taskline);
         taskline.append(TaskEvent::RunStarted {
             run_id: run_id.clone(),
-            goal,
+            goal: input.goal,
+            images,
             run_number,
         })?;
         drop(taskline);
@@ -351,6 +411,12 @@ impl Engine {
 enum ControlMessage {
     Decision { call_id: String, decision: Decision },
     Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    Submit,
+    Continue,
 }
 
 struct ControlInbox {
@@ -594,7 +660,7 @@ async fn run_loop(
     inner: &EngineInner,
     inbox: &mut ControlInbox,
     emitter: &mut EventEmitter,
-    _resume: bool,
+    resume: bool,
 ) -> Result<LoopOutcome, EngineError> {
     let entries = inner.replay()?;
     let view = TaskView::from_journal(&entries);
@@ -602,7 +668,12 @@ async fn run_loop(
         return Ok(LoopOutcome::AlreadyTerminal(view.status));
     }
 
-    let mut messages = hydrate(inner, &entries)?;
+    let exempt = if resume {
+        pending_call_keys(&entries)
+    } else {
+        HashSet::new()
+    };
+    let mut messages = hydrate(inner, &entries, &exempt)?;
     let mut turn_count = current_run_turns(&entries);
     let mut next_turn = max_turn_id(&entries).saturating_add(1);
     let mut open_turn = open_turn_id(&entries);
@@ -880,39 +951,145 @@ async fn execute_batch(
     Ok(BatchOutcome::Continue)
 }
 
-fn hydrate(inner: &EngineInner, entries: &[Journaled]) -> Result<Vec<Message>, EngineError> {
+fn hydrate(
+    inner: &EngineInner,
+    entries: &[Journaled],
+    exempt: &HashSet<(u32, String)>,
+) -> Result<Vec<Message>, EngineError> {
     let mut messages = Vec::new();
     if !inner.config.system_prompt.trim().is_empty() {
         messages.push(Message::system(inner.config.system_prompt.clone()));
     }
 
-    for entry in entries {
-        match &entry.event {
-            TaskEvent::RunStarted { goal, .. } => messages.push(Message::user(goal.clone())),
+    let mut index = 0;
+    while index < entries.len() {
+        match &entries[index].event {
+            TaskEvent::RunStarted { goal, images, .. } => {
+                messages.push(run_started_message(inner, goal, images)?);
+                index += 1;
+            }
             TaskEvent::AssistantAction {
-                text, tool_calls, ..
-            } => messages.push(Message::assistant(text.clone(), tool_calls.clone())),
+                turn_id,
+                text,
+                tool_calls,
+            } => {
+                if text.is_none() && tool_calls.is_empty() {
+                    index += 1;
+                    continue;
+                }
+
+                messages.push(Message::assistant(text.clone(), tool_calls.clone()));
+                if tool_calls.is_empty() {
+                    index += 1;
+                    continue;
+                }
+
+                let end = batch_end(entries, index + 1);
+                let results =
+                    collect_batch_tool_results(inner, &entries[index + 1..end], *turn_id)?;
+                let rejected = collect_batch_rejections(&entries[index + 1..end], *turn_id);
+                for call in tool_calls {
+                    let key = (*turn_id, call.call_id.clone());
+                    if let Some((detail, content)) = results.get(&key) {
+                        messages.push(Message::tool(
+                            call.call_id.clone(),
+                            render_detail(content, detail),
+                        ));
+                    } else if !exempt.contains(&key) {
+                        let content = if rejected.contains(&key) {
+                            "user rejected"
+                        } else {
+                            "run ended before execution"
+                        };
+                        messages.push(Message::tool(call.call_id.clone(), content));
+                    }
+                }
+                index = end;
+            }
             TaskEvent::ToolResulted {
                 call_id, detail, ..
             } => {
-                let content = {
-                    let book = lock(&inner.detailbook);
-                    book.get(&detail.key)?
-                };
+                let content = lock(&inner.detailbook).get(&detail.key)?;
                 messages.push(Message::tool(
                     call_id.clone(),
                     render_detail(&content, detail),
                 ));
+                index += 1;
             }
             TaskEvent::FinalAnswer { text } => {
-                messages.push(Message::assistant(Some(text.clone()), Vec::new()))
+                if !last_message_is_same_answer(&messages, text) {
+                    messages.push(Message::assistant(Some(text.clone()), Vec::new()));
+                }
+                index += 1;
             }
             TaskEvent::TurnStarted { .. }
             | TaskEvent::ConfirmationDecision { .. }
-            | TaskEvent::RunFinished { .. } => {}
+            | TaskEvent::RunFinished { .. } => index += 1,
         }
     }
     Ok(messages)
+}
+
+fn batch_end(entries: &[Journaled], start: usize) -> usize {
+    let mut end = start;
+    while end < entries.len()
+        && matches!(
+            entries[end].event,
+            TaskEvent::ToolResulted { .. } | TaskEvent::ConfirmationDecision { .. }
+        )
+    {
+        end += 1;
+    }
+    end
+}
+
+type CallKey = (u32, String);
+
+fn collect_batch_tool_results(
+    inner: &EngineInner,
+    entries: &[Journaled],
+    turn_id: u32,
+) -> Result<HashMap<CallKey, (DetailRef, Vec<u8>)>, EngineError> {
+    let mut results = HashMap::new();
+    for entry in entries {
+        if let TaskEvent::ToolResulted {
+            turn_id: result_turn,
+            call_id,
+            detail,
+            ..
+        } = &entry.event
+        {
+            if *result_turn == turn_id {
+                let content = lock(&inner.detailbook).get(&detail.key)?;
+                results
+                    .entry((turn_id, call_id.clone()))
+                    .or_insert_with(|| (detail.clone(), content));
+            }
+        }
+    }
+    Ok(results)
+}
+
+fn collect_batch_rejections(entries: &[Journaled], turn_id: u32) -> HashSet<CallKey> {
+    entries
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            TaskEvent::ConfirmationDecision {
+                turn_id: decision_turn,
+                call_id,
+                decision: Decision::Reject,
+            } if *decision_turn == turn_id => Some((turn_id, call_id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn last_message_is_same_answer(messages: &[Message], text: &str) -> bool {
+    messages.last().is_some_and(|message| {
+        message.role == "assistant"
+            && message.tool_calls.is_empty()
+            && message.text_content().as_deref() == Some(text)
+    })
 }
 
 fn render_detail(content: &[u8], detail: &DetailRef) -> String {
@@ -943,11 +1120,15 @@ fn latest_batch(entries: &[Journaled]) -> Option<Batch> {
                     pending: tool_calls.clone(),
                 });
             }
-            TaskEvent::ToolResulted { call_id, .. } => {
+            TaskEvent::ToolResulted {
+                turn_id, call_id, ..
+            } => {
                 if let Some(batch) = &mut batch {
-                    batch
-                        .pending
-                        .retain(|call| call.call_id.as_str() != call_id.as_str());
+                    if *turn_id == batch.turn_id {
+                        batch
+                            .pending
+                            .retain(|call| call.call_id.as_str() != call_id.as_str());
+                    }
                 }
             }
             TaskEvent::FinalAnswer { .. } | TaskEvent::RunFinished { .. } => batch = None,
@@ -955,6 +1136,18 @@ fn latest_batch(entries: &[Journaled]) -> Option<Batch> {
         }
     }
     batch
+}
+
+fn pending_call_keys(entries: &[Journaled]) -> HashSet<(u32, String)> {
+    latest_batch(entries)
+        .map(|batch| {
+            batch
+                .pending
+                .into_iter()
+                .map(|call| (batch.turn_id, call.call_id))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn latest_run_id(entries: &[Journaled]) -> Option<String> {
@@ -1017,6 +1210,64 @@ impl EngineInner {
     fn put_detail(&self, kind: DetailKind, content: &[u8]) -> Result<DetailRef, EngineError> {
         Ok(lock(&self.detailbook).put(kind, content)?)
     }
+
+    fn normalize_host_images(
+        &self,
+        images: Vec<ImageSource>,
+    ) -> Result<Vec<ImageSource>, EngineError> {
+        let mut normalized = Vec::with_capacity(images.len());
+        for image in images {
+            if matches!(image, ImageSource::Blob { .. }) {
+                return Err(ImageError::BlobNotAcceptedFromHost.into());
+            }
+            image.validate()?;
+            match image {
+                ImageSource::Inline { mime, base64 } => {
+                    let content = STANDARD
+                        .decode(&base64)
+                        .map_err(|err| ImageError::BadInlineBase64(err.to_string()))?;
+                    let detail = self.put_detail(DetailKind::Image, &content)?;
+                    normalized.push(ImageSource::Blob { mime, detail });
+                }
+                image => normalized.push(image),
+            }
+        }
+        Ok(normalized)
+    }
+}
+
+fn run_started_message(
+    inner: &EngineInner,
+    goal: &str,
+    images: &[ImageSource],
+) -> Result<Message, EngineError> {
+    if images.is_empty() {
+        return Ok(Message::user(goal.to_owned()));
+    }
+
+    let mut blocks = vec![ContentBlock::Text(goal.to_owned())];
+    for image in images {
+        match image {
+            ImageSource::Inline { .. } => return Err(LoadError::InlineInJournal.into()),
+            ImageSource::Url(url) => {
+                image.validate()?;
+                blocks.push(ContentBlock::Image(ImageSource::Url(url.clone())));
+            }
+            ImageSource::Blob { mime, detail } => {
+                image.validate()?;
+                let content = match lock(&inner.detailbook).get(&detail.key) {
+                    Ok(content) => content,
+                    Err(DetailError::NotFound(_)) => {
+                        return Err(LoadError::MissingImageBlob(detail.key.clone()).into())
+                    }
+                    Err(err) => return Err(EngineError::Detail(err)),
+                };
+                let data_url = format!("data:{mime};base64,{}", STANDARD.encode(content));
+                blocks.push(ContentBlock::Image(ImageSource::Url(data_url)));
+            }
+        }
+    }
+    Ok(Message::user_with_content(blocks))
 }
 
 async fn finalize(
@@ -1068,6 +1319,7 @@ async fn finalize(
             host_event = Some(Event::Error {
                 message: reason.clone().unwrap_or_else(|| "run cancelled".into()),
             });
+            let _ = close_terminal_pending_calls(&inner);
             let _ = inner.append(TaskEvent::RunFinished {
                 status: RunStatus::Cancelled,
                 reason,
@@ -1078,6 +1330,7 @@ async fn finalize(
             host_event = Some(Event::Error {
                 message: format!("budget exceeded: {reason}"),
             });
+            let _ = close_terminal_pending_calls(&inner);
             let _ = inner.append(TaskEvent::RunFinished {
                 status: RunStatus::BudgetExceeded,
                 reason: Some(reason),
@@ -1088,6 +1341,7 @@ async fn finalize(
             host_event = Some(Event::Error {
                 message: format!("run interrupted: {reason}"),
             });
+            let _ = close_terminal_pending_calls(&inner);
             let _ = inner.append(TaskEvent::RunFinished {
                 status: RunStatus::Interrupted,
                 reason: Some(reason),
@@ -1098,6 +1352,7 @@ async fn finalize(
             host_event = Some(Event::Error {
                 message: format!("run failed: {reason}"),
             });
+            let _ = close_terminal_pending_calls(&inner);
             let _ = inner.append(TaskEvent::RunFinished {
                 status: RunStatus::Failed,
                 reason: Some(reason),
@@ -1121,6 +1376,34 @@ fn clear_active(active: &mut MutexGuard<'_, Option<String>>, run_id: &str) {
     if active.as_deref() == Some(run_id) {
         **active = None;
     }
+}
+
+fn close_terminal_pending_calls(inner: &EngineInner) -> Result<(), EngineError> {
+    let entries = inner.replay()?;
+    let Some(batch) = latest_batch(&entries) else {
+        return Ok(());
+    };
+    if batch.calls_empty || batch.pending.is_empty() {
+        return Ok(());
+    }
+
+    let rejected = collect_batch_rejections(&entries, batch.turn_id);
+    for call in batch.pending {
+        let key = (batch.turn_id, call.call_id.clone());
+        let (kind, content): (DetailKind, &[u8]) = if rejected.contains(&key) {
+            (DetailKind::Rejected, b"user rejected")
+        } else {
+            (DetailKind::ToolError, b"run ended before execution")
+        };
+        let detail = inner.put_detail(kind, content)?;
+        inner.append(TaskEvent::ToolResulted {
+            turn_id: batch.turn_id,
+            call_id: call.call_id,
+            detail,
+            is_error: true,
+        })?;
+    }
+    Ok(())
 }
 
 fn prepare_workspace(path: &Path) -> Result<(), EngineError> {

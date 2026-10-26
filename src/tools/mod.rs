@@ -16,7 +16,10 @@ use thiserror::Error;
 
 use crate::taskmemo::detailbook::DetailKind;
 
-pub mod builtin;
+pub mod common;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
 
 /// The model-visible description of a tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,17 +220,42 @@ impl ToolRegistry {
     }
 }
 
-/// Build the four MVP tools. Keeping this in the tool module means the engine
-/// never needs to know about individual tool implementations.
-pub fn builtin_registry(config: &ToolConfig) -> Result<ToolRegistry, ToolError> {
-    use crate::tool::builtin::fs::{ReadFileTool, WriteFileTool};
-    use crate::tool::builtin::http::HttpRequestTool;
-    use crate::tool::builtin::shell::ShellTool;
-
+/// Build the default tool set for the current host: common tools plus the
+/// tools that only exist on this platform.
+pub fn default_registry(config: &ToolConfig) -> Result<ToolRegistry, ToolError> {
     let mut registry = ToolRegistry::new();
-    registry.register(ReadFileTool::new(config.clone()))?;
-    registry.register(WriteFileTool::new(config.clone()))?;
-    registry.register(HttpRequestTool::new(config.clone())?)?;
-    registry.register(ShellTool::new(config.clone()))?;
+    registry.register(common::read_file::ReadFileTool::new(config.clone()))?;
+    registry.register(common::write_file::WriteFileTool::new(config.clone()))?;
+    registry.register(common::http::HttpRequestTool::new(config.clone())?)?;
+
+    #[cfg(target_os = "macos")]
+    registry.register(macos::shell::ShellTool::new(config.clone()))?;
+
     Ok(registry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn default_registry_contains_exactly_the_platform_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = default_registry(&ToolConfig::new(dir.path())).unwrap();
+        let names: BTreeSet<_> = registry.specs().into_iter().map(|spec| spec.name).collect();
+
+        #[cfg(target_os = "macos")]
+        let expected: BTreeSet<_> = ["http_request", "read_file", "shell", "write_file"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        #[cfg(not(target_os = "macos"))]
+        let expected: BTreeSet<_> = ["http_request", "read_file", "write_file"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        assert_eq!(names, expected);
+    }
 }

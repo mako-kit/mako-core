@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 
 use crate::taskmemo::detailbook::DetailKind;
-use crate::tool::{Tool, ToolConfig, ToolError, ToolOutput, ToolSpec};
+use crate::tools::{Tool, ToolConfig, ToolError, ToolOutput, ToolSpec};
 
 pub struct ShellTool {
     spec: ToolSpec,
@@ -54,16 +54,9 @@ impl Tool for ShellTool {
             .ok_or_else(|| ToolError::invalid("shell", "missing non-empty string `command`"))?;
         let cwd = resolve_cwd(&self.config, args.get("cwd").and_then(Value::as_str))?;
 
-        #[cfg(unix)]
         let mut command = {
             let mut command = Command::new("sh");
             command.arg("-c").arg(command_text);
-            command
-        };
-        #[cfg(windows)]
-        let mut command = {
-            let mut command = Command::new("cmd");
-            command.arg("/C").arg(command_text);
             command
         };
 

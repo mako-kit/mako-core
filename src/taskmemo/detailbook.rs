@@ -25,6 +25,7 @@ pub enum DetailKind {
     FileWrite,
     HttpBody,
     ShellOutput,
+    Image,
     Rejected,
     ToolError,
     Generic,

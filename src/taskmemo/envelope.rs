@@ -15,6 +15,7 @@ use thiserror::Error;
 
 use crate::taskmemo::detailbook::{DetailBook, DetailError, DetailRef, FsDetailBook};
 use crate::taskmemo::taskline::{FsTaskLine, Journaled, TaskEvent, TaskLine, TaskLineError};
+use crate::taskmemo::types::ImageSource;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -135,10 +136,22 @@ pub fn export_taskmemo(
     let mut manifest = Vec::new();
     let mut seen_keys = HashSet::new();
     for entry in &entries {
-        if let TaskEvent::ToolResulted { detail, .. } = &entry.event {
-            if seen_keys.insert(detail.key.clone()) {
-                manifest.push(detail.clone());
+        match &entry.event {
+            TaskEvent::ToolResulted { detail, .. } => {
+                if seen_keys.insert(detail.key.clone()) {
+                    manifest.push(detail.clone());
+                }
             }
+            TaskEvent::RunStarted { images, .. } => {
+                for image in images {
+                    if let ImageSource::Blob { detail, .. } = image {
+                        if seen_keys.insert(detail.key.clone()) {
+                            manifest.push(detail.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -261,9 +274,20 @@ pub fn load_taskmemo(
 fn collect_journal_refs(entries: &[Journaled]) -> HashMap<String, DetailRef> {
     let mut refs = HashMap::new();
     for entry in entries {
-        if let TaskEvent::ToolResulted { detail, .. } = &entry.event {
-            refs.entry(detail.key.clone())
-                .or_insert_with(|| detail.clone());
+        match &entry.event {
+            TaskEvent::ToolResulted { detail, .. } => {
+                refs.entry(detail.key.clone())
+                    .or_insert_with(|| detail.clone());
+            }
+            TaskEvent::RunStarted { images, .. } => {
+                for image in images {
+                    if let ImageSource::Blob { detail, .. } = image {
+                        refs.entry(detail.key.clone())
+                            .or_insert_with(|| detail.clone());
+                    }
+                }
+            }
+            _ => {}
         }
     }
     refs
@@ -332,6 +356,7 @@ mod tests {
     use crate::model::ToolCall;
     use crate::taskmemo::detailbook::DetailKind;
     use crate::taskmemo::taskline::TaskView;
+    use crate::taskmemo::types::ImageSource;
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -350,6 +375,7 @@ mod tests {
         line.append(TaskEvent::RunStarted {
             run_id: "run-1".into(),
             goal: "read".into(),
+            images: Vec::new(),
             run_number: 1,
         })
         .unwrap();
@@ -570,5 +596,49 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn export_load_preserves_run_started_images() {
+        let source = tempdir().unwrap();
+        let mut line = FsTaskLine::new(source.path()).unwrap();
+        let mut book = FsDetailBook::new(source.path()).unwrap();
+        let image = book.put(DetailKind::Image, b"png-bytes").unwrap();
+        line.append(TaskEvent::RunStarted {
+            run_id: "run-image".into(),
+            goal: "look".into(),
+            images: vec![ImageSource::Blob {
+                mime: "image/png".into(),
+                detail: image.clone(),
+            }],
+            run_number: 1,
+        })
+        .unwrap();
+        line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
+        line.append(TaskEvent::FinalAnswer {
+            text: "done".into(),
+        })
+        .unwrap();
+        line.append(TaskEvent::RunFinished {
+            status: RunStatus::Done,
+            reason: None,
+        })
+        .unwrap();
+
+        let envelope = export_taskmemo(&line, &book, None).unwrap();
+        assert!(envelope
+            .payload
+            .manifest
+            .iter()
+            .any(|entry| entry.key == image.key && entry.kind == DetailKind::Image));
+        let expected = line.replay().unwrap();
+
+        let target = tempdir().unwrap();
+        let loaded = load_taskmemo(target.path().join("loaded"), &envelope).unwrap();
+        assert_eq!(loaded.taskline.replay().unwrap(), expected);
+        assert_eq!(
+            loaded.detailbook.get(&image.key).unwrap(),
+            b"png-bytes".to_vec()
+        );
     }
 }

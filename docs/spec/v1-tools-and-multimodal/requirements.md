@@ -31,26 +31,50 @@
 7. 调整后 `cargo build` 在 macOS SHALL 只编入 common + macos 工具，且全部既有测试仍通过。
 8. 工具文件粒度 SHALL 为"一独立命令一文件 / 一命令族一文件"：`common/read_file.rs`、`common/write_file.rs`、`common/http.rs`（http 族）。
 
-## 需求 2：Message 多模态化
+## 需求 2：多模态输入入口与存储（端到端，非仅结构）
 
-**用户故事**：作为开发者，我要让模型消息能携带图片，使 agent 具备图片识别能力，且结构为后续多模态产出留好位置。
+**用户故事**：作为用户，我要能在提交任务时带图片，让 agent 看图干活，且图片在崩溃恢复/跨端交接后不丢。
+
+> 背景：仅把 `Message.content` 改成块序列不够——图片必须有从宿主进入 run、落 journal、恢复还原的完整通路（review P0）。
+
+> 统一术语：图片用单一 `ImageSource`（`Url` / `Inline{mime,base64}` / `Blob{mime,detail}`），不再有 StoredImage/ImageData（见 design §2）。
 
 验收标准：
-1. Message 的 content SHALL 从纯 `String` 升级为内容块序列，每块为文本或图片（可扩展其它模态）。
-2. 图片块 SHALL 支持 OpenAI 兼容的 `image_url`（含 base64 data URL 与远程 URL 两种）。
-3. 纯文本消息 SHALL 保持简洁构造方式（不因多模态而让纯文本用例变繁琐）。
-4. `OpenAiClient` SHALL 把多模态 Message 序列化为 OpenAI 兼容 chat/completions 的 content 数组格式。
-5. 大图片原文 SHALL 可进 DetailBook（content-addressed），Message/journal 侧按引用处理，避免原文灌入 TaskLine。
-6. WHEN 配置的模型不支持图片 THEN 发送图片 SHALL 产生清晰的错误或降级，不静默失败。
-7. 结构升级 SHALL 不破坏既有纯文本闭环与全部既有测试。
+1. Message 的 content SHALL 从纯 `String` 升级为内容块序列 `Vec<ContentBlock>`，每块为文本或图片（可扩展）。纯文本 = 单个文本块。
+2. SHALL 提供带图片的用户输入入口 `TaskInput { goal, images: Vec<ImageSource> }` + `submit_input`；保留 `submit(String)` 作纯文本便捷入口。**宿主输入的 images SHALL 只允许 `Url | Inline`**——`Blob` 是 Engine 归一化后的内部/journal 表示，不接受宿主直接传入（避免引用新 taskdir 不存在的 key）。
+3. `RunStarted` 事件 SHALL 携带用户图片 `images: Vec<ImageSource>`；对旧 journal SHALL 用 `#[serde(default)]` 兼容。
+4. `submit_input` SHALL 在 append `RunStarted` 前归一化：`Inline` → 写入 DetailBook（content-addressed，`DetailKind::Image`）变为 `Blob`，`Url` 原样。**journal 里的图片 SHALL 只含 `Url | Blob`，永不含 `Inline`（base64 不落 TaskLine）。**
+5. `DetailKind` SHALL 新增 `Image`；`Blob{mime, detail}` SHALL 随带 MIME，以便恢复后重建 `data:{mime};base64,...`；`Blob.detail.kind` SHALL 为 `Image`。
+6. `hydrate()` SHALL 从 journal 还原用户图片；`submit_input → kill/resume → export/load` 的多模态往返 SHALL 不丢图。
+7. 图片 SHALL 只允许出现在 `user` 消息；`system`/`assistant`/`tool` 带图片 SHALL 返回清晰错误。
+8. 加载 journal 时：WHEN `RunStarted.images` 含 `Inline`（违反不变量）或含当前 DetailBook 不存在的 `Blob` THEN SHALL 明确报错，不静默发空图。
+
+## 需求 3：多模态序列化与模型能力
+
+**用户故事**：作为开发者，我要内核把带图消息按 OpenAI 格式发出，且对不支持图片的模型明确报错、不静默丢图。
+
+验收标准：
+1. `OpenAiClient` SHALL 把多模态 Message 序列化为 OpenAI 兼容 content 数组（`[{type:text},{type:image_url}]`）；单文本块可序列化为字符串 content（兼容老模型）。
+2. **`ImageSource::Blob` 的解引用 SHALL 由 Engine 在调用 `chat()` 前完成**（从 DetailBook 取出转 data URL，`Url` 原样）；`ModelClient`/`OpenAiClient` SHALL NOT 持有 DetailBook 或 taskdir。
+3. 不变量：传给 `ModelClient` 的 Message SHALL NOT 残留 `Blob`/未解析 `DetailRef`；违反 SHALL 返回明确错误。
+4. `ModelClient::supports_images()` SHALL 默认 `false`；`OpenAiClient` 经显式配置开启。WHEN 向不支持图片的模型发图 THEN SHALL 返回专门错误变体（如 `UnsupportedImages`），不降级、不静默丢图。
+5. 升级 SHALL 不破坏既有纯文本闭环与全部既有测试。
 
 ---
 
+## 边界债（本次标注，是否现在处理由架构定；延期不得默认合理）
+
+- `src/bin/mako.rs` 是**临时验收宿主，不是产品 CLI**；产品 CLI 后续在 `mako-cli` 独立实现。任务 1 的"更新调用"针对的是验收宿主，不把它当产品壳扩展。
+- `EngineConfig` 携带 `workspace_root`/`tool_timeout`/`max_output_bytes` 并创建 workspace，属宿主/工具配置向内核渗透。工具目录化后 SHALL 把 `ToolConfig` 组装决策向宿主靠拢；Engine 不应同时管具体工具配置与 workspace 生命周期。本次是否重构由架构定，延期则明确记为边界债。
+
 ## 验收测试清单
 
-- [ ] 内核不依赖具体工具：删除/替换某平台工具目录后，engine/taskmemo 仍编译。
-- [ ] 平台裁剪：macOS 构建只含 common + macos；工具实现文件内无 `#[cfg]`。
-- [ ] 既有测试全绿（54 个不回归）。
-- [ ] 多模态序列化：构造一条 text + image_url 消息，序列化出的 JSON 符合 OpenAI chat/completions content 数组格式。
-- [ ] 纯文本不回归：既有纯文本 Message 构造与闭环不变。
-- [ ] 大图入 DetailBook：图片原文按 content-addressed 存储，journal 只存引用。
+- [ ] 内核不依赖具体工具：`engine`/`taskmemo` 不 import `tools::common::*`/`tools::macos::*` 具体实现 —— 由 CI `rg` 检查 + review 门禁保证（非 Rust 断言、非临时脚本）。
+- [ ] 平台工具集：macOS `default_registry()` 含且仅含 read_file/write_file/http_request/shell（工具名断言）。
+- [ ] 既有 54 测试全绿（不回归）。
+- [ ] 多模态序列化：text+image_url 消息序列化 JSON 符合 OpenAI 格式；Base64 data URL 与远程 URL 两路都覆盖。
+- [ ] 纯文本不回归：既有纯文本构造与闭环不变。
+- [ ] 图片入 DetailBook + journal 只存引用；`DetailKind::Image` + MIME 随引用保存。
+- [ ] 端到端：带图 `submit_input → kill/resume → export/load` 后不丢图。
+- [ ] 能力错误：向不支持图片的模型发图返回 `UnsupportedImages`，纯文本模型与 fake 不受影响。
+- [ ] DetailRef 解析归属：传入 `ModelClient` 的 Message 无未解析 DetailRef。

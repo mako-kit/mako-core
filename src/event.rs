@@ -69,3 +69,12 @@ pub enum RunStatus {
     BudgetExceeded,
     Interrupted,
 }
+
+impl RunStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Done | Self::Failed | Self::Cancelled | Self::BudgetExceeded | Self::Interrupted
+        )
+    }
+}

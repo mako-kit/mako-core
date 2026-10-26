@@ -6,7 +6,7 @@ use mako_core::{RunStatus, ToolCall};
 use serde_json::json;
 use tempfile::tempdir;
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[test]
 fn kill9_recovery_executes_a_pending_action_once() {
     let temp = tempdir().unwrap();
@@ -19,6 +19,7 @@ fn kill9_recovery_executes_a_pending_action_once() {
         line.append(TaskEvent::RunStarted {
             run_id: "run-1".into(),
             goal: "append once".into(),
+            images: Vec::new(),
             run_number: 1,
         })
         .unwrap();
@@ -104,7 +105,7 @@ fn kill9_recovery_executes_a_pending_action_once() {
     assert!(view.pending_calls.is_empty());
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn replay_view(taskdir: &std::path::Path) -> TaskView {
     let line = FsTaskLine::new(taskdir).unwrap();
     TaskView::from_journal(&line.replay().unwrap())

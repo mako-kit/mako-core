@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::event::{Decision, RunStatus};
-use crate::model::ToolCall;
 use crate::taskmemo::detailbook::DetailRef;
+use crate::taskmemo::types::{ImageSource, ToolCall};
 
 /// A journal entry with its position in the append-only log.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -31,6 +31,8 @@ pub enum TaskEvent {
     RunStarted {
         run_id: String,
         goal: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageSource>,
         run_number: u32,
     },
     TurnStarted {
@@ -415,6 +417,7 @@ mod tests {
             .append(TaskEvent::RunStarted {
                 run_id: "run-1".into(),
                 goal: "fix it".into(),
+                images: Vec::new(),
                 run_number: 1,
             })
             .unwrap();
@@ -448,6 +451,7 @@ mod tests {
         line.append(TaskEvent::RunStarted {
             run_id: "run-1".into(),
             goal: "edit files".into(),
+            images: Vec::new(),
             run_number: 1,
         })
         .unwrap();
@@ -484,6 +488,7 @@ mod tests {
         line.append(TaskEvent::RunStarted {
             run_id: "run-1".into(),
             goal: "finish".into(),
+            images: Vec::new(),
             run_number: 1,
         })
         .unwrap();
@@ -509,6 +514,7 @@ mod tests {
         line.append(TaskEvent::RunStarted {
             run_id: "run-1".into(),
             goal: "stop".into(),
+            images: Vec::new(),
             run_number: 1,
         })
         .unwrap();

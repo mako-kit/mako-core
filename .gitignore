@@ -1,3 +1,20 @@
 /target/
 .tools/
 .DS_Store
+
+# Local runtime state
+/.mako-task/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Editor metadata
+.vscode/
+.idea/
+
+# Temporary architecture/coder exchange
+docs/spec/*/临时沟通-不提交/
+docs/spec/临时沟通-不提交/
+docs/spec/交换区-不提交/

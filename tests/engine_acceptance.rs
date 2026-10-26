@@ -3,11 +3,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use mako_core::model::{Message, ModelClient, ModelError, ModelReply, ToolCall};
 use mako_core::taskmemo::detailbook::{DetailBook, FsDetailBook};
 use mako_core::taskmemo::taskline::{FsTaskLine, TaskEvent, TaskLine};
 use mako_core::{
-    Decision, Engine, EngineConfig, Event, RunStatus, Tool, ToolOutput, ToolRegistry, ToolSpec,
+    ContentBlock, Decision, Engine, EngineConfig, Event, ImageError, ImageSource, RunStatus,
+    TaskInput, Tool, ToolOutput, ToolRegistry, ToolSpec,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -177,7 +180,7 @@ fn builtin_engine(
     workspace: &std::path::Path,
 ) -> Engine {
     let config = EngineConfig::new(taskdir).with_workspace_root(workspace);
-    let tools = mako_core::builtin_registry(&config.tool_config()).unwrap();
+    let tools = mako_core::default_registry(&config.tool_config()).unwrap();
     Engine::new(config, model, tools).unwrap()
 }
 
@@ -215,7 +218,7 @@ async fn tool_result_is_injected_into_the_next_model_view() {
     assert!(seen[1].iter().any(|message| {
         message.role.as_str() == "tool"
             && message.tool_call_id.as_deref() == Some("c1")
-            && message.content.as_deref() == Some("hello")
+            && message.text_content().as_deref() == Some("hello")
     }));
 }
 
@@ -244,7 +247,7 @@ async fn read_file_smoke_injects_the_file_content_into_the_next_turn() {
     assert!(seen[1].iter().any(|message| {
         message.role == "tool"
             && message.tool_call_id.as_deref() == Some("read_1")
-            && message.content.as_deref() == Some("alpha")
+            && message.text_content().as_deref() == Some("alpha")
     }));
     let view = engine.task_view().unwrap();
     assert!(view
@@ -287,6 +290,7 @@ async fn journaled_reject_without_result_is_materialized_on_resume() {
         line.append(TaskEvent::RunStarted {
             run_id: "run-old".into(),
             goal: "write".into(),
+            images: Vec::new(),
             run_number: 1,
         })
         .unwrap();
@@ -522,7 +526,7 @@ async fn confirmation_timeout_marks_the_run_interrupted() {
     }]));
     let mut config = EngineConfig::new(dir.path()).with_workspace_root(workspace.clone());
     config.decision_timeout = std::time::Duration::from_millis(25);
-    let tools = mako_core::builtin_registry(&config.tool_config()).unwrap();
+    let tools = mako_core::default_registry(&config.tool_config()).unwrap();
     let engine = Engine::new(config, model, tools).unwrap();
     let (handle, mut events) = engine.submit("write".into()).await.unwrap();
 
@@ -533,7 +537,12 @@ async fn confirmation_timeout_marks_the_run_interrupted() {
     }
 
     assert_eq!(handle.status(), RunStatus::Interrupted);
-    assert_eq!(engine.task_view().unwrap().status, RunStatus::Interrupted);
+    let view = engine.task_view().unwrap();
+    assert_eq!(view.status, RunStatus::Interrupted);
+    assert!(view.pending_calls.is_empty());
+    assert!(view.actions.iter().any(|action| {
+        action.call_id == "c1" && action.detail.kind == mako_core::DetailKind::ToolError
+    }));
     assert!(matches!(
         engine.resume().await,
         Err(mako_core::EngineError::NotResumable(RunStatus::Interrupted))
@@ -554,6 +563,7 @@ async fn resume_does_not_replay_a_completed_tool_call() {
         line.append(TaskEvent::RunStarted {
             run_id: "run-1".into(),
             goal: "continue".into(),
+            images: Vec::new(),
             run_number: 1,
         })
         .unwrap();
@@ -597,6 +607,7 @@ async fn resume_executes_only_the_remaining_calls_from_a_crashed_batch() {
         line.append(TaskEvent::RunStarted {
             run_id: "run-1".into(),
             goal: "continue batch".into(),
+            images: Vec::new(),
             run_number: 1,
         })
         .unwrap();
@@ -659,6 +670,7 @@ async fn taskmemo_can_handoff_a_running_task_to_another_model() {
     line.append(TaskEvent::RunStarted {
         run_id: "run-a".into(),
         goal: "handoff".into(),
+        images: Vec::new(),
         run_number: 1,
     })
     .unwrap();
@@ -692,4 +704,205 @@ async fn taskmemo_can_handoff_a_running_task_to_another_model() {
     let (handle, mut events) = engine.resume().await.unwrap();
     assert_eq!(wait_for_done(&handle, &mut events).await, "from model B");
     assert_eq!(engine.task_view().unwrap().status, RunStatus::Done);
+}
+
+#[tokio::test]
+async fn inline_image_is_stored_and_resolved_to_a_data_url() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptModel::new(vec![ModelReply::text("seen")]));
+    let engine = engine_with(model.clone(), dir.path());
+    let image_bytes = b"image-bytes";
+    let inline = STANDARD.encode(image_bytes);
+
+    let input = TaskInput {
+        goal: "look at this".into(),
+        images: vec![ImageSource::Inline {
+            mime: "image/png".into(),
+            base64: inline.clone(),
+        }],
+    };
+    let (handle, mut events) = engine.submit_input(input).await.unwrap();
+    assert_eq!(wait_for_done(&handle, &mut events).await, "seen");
+
+    let seen = model.seen.lock().unwrap();
+    let user = seen[0]
+        .iter()
+        .find(|message| message.role == "user")
+        .unwrap();
+    assert_eq!(user.text_content().as_deref(), Some("look at this"));
+    let expected = format!("data:image/png;base64,{inline}");
+    assert!(matches!(
+        &user.content[1],
+        ContentBlock::Image(ImageSource::Url(url)) if url == &expected
+    ));
+    drop(seen);
+
+    let entries = FsTaskLine::new(dir.path()).unwrap().replay().unwrap();
+    let images = entries
+        .iter()
+        .find_map(|entry| match &entry.event {
+            TaskEvent::RunStarted { images, .. } => Some(images),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(images.len(), 1);
+    let detail = match &images[0] {
+        ImageSource::Blob { mime, detail } => {
+            assert_eq!(mime, "image/png");
+            assert_eq!(detail.kind, mako_core::DetailKind::Image);
+            detail.clone()
+        }
+        other => panic!("expected a Blob in the journal, got {other:?}"),
+    };
+
+    let journal_json = serde_json::to_string(&entries).unwrap();
+    assert!(!journal_json.contains(&inline));
+    assert!(!journal_json.contains("Inline"));
+
+    let book = FsDetailBook::new(dir.path()).unwrap();
+    assert_eq!(book.get(&detail.key).unwrap(), image_bytes.to_vec());
+}
+
+#[tokio::test]
+async fn host_input_rejects_blobs_and_data_urls() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptModel::new(vec![ModelReply::text("should not run")]));
+    let engine = engine_with(model, dir.path());
+
+    let blob = TaskInput {
+        goal: "blob".into(),
+        images: vec![ImageSource::Blob {
+            mime: "image/png".into(),
+            detail: mako_core::DetailRef {
+                key: "a".repeat(64),
+                bytes: 1,
+                kind: mako_core::DetailKind::Image,
+            },
+        }],
+    };
+    assert!(matches!(
+        engine.submit_input(blob).await,
+        Err(mako_core::EngineError::Image(
+            ImageError::BlobNotAcceptedFromHost
+        ))
+    ));
+
+    let data_url = TaskInput {
+        goal: "data url".into(),
+        images: vec![ImageSource::Url("data:image/png;base64,AAAA".into())],
+    };
+    assert!(matches!(
+        engine.submit_input(data_url).await,
+        Err(mako_core::EngineError::Image(ImageError::BadUrl(_)))
+    ));
+}
+
+async fn resume_with_image(image: ImageSource) -> (tempfile::TempDir, Arc<ScriptModel>, String) {
+    let dir = tempdir().unwrap();
+    {
+        let mut line = FsTaskLine::new(dir.path()).unwrap();
+        line.append(TaskEvent::RunStarted {
+            run_id: "run-image".into(),
+            goal: "image".into(),
+            images: vec![image],
+            run_number: 1,
+        })
+        .unwrap();
+    }
+    let model = Arc::new(ScriptModel::new(vec![ModelReply::text("unused")]));
+    let engine = engine_with(model.clone(), dir.path());
+    let (_handle, mut events) = engine.resume().await.unwrap();
+    let message = loop {
+        match events.recv().await {
+            Some(envelope) => {
+                if let Event::Error { message } = envelope.event {
+                    break message;
+                }
+            }
+            None => panic!("event stream ended without an error"),
+        }
+    };
+    assert!(model.seen.lock().unwrap().is_empty());
+    (dir, model, message)
+}
+
+#[tokio::test]
+async fn resuming_a_journal_with_inline_images_reports_an_error() {
+    let (_dir, _model, message) = resume_with_image(ImageSource::Inline {
+        mime: "image/png".into(),
+        base64: "AAAA".into(),
+    })
+    .await;
+    assert!(message.contains("Inline"));
+}
+
+#[tokio::test]
+async fn resuming_a_journal_with_a_missing_image_blob_reports_an_error() {
+    let key = FsDetailBook::key_for(b"never stored");
+    let (_dir, _model, message) = resume_with_image(ImageSource::Blob {
+        mime: "image/png".into(),
+        detail: mako_core::DetailRef {
+            key: key.clone(),
+            bytes: 12,
+            kind: mako_core::DetailKind::Image,
+        },
+    })
+    .await;
+    assert!(message.contains(&key));
+}
+
+#[tokio::test]
+async fn resuming_with_a_valid_image_blob_rebuilds_the_data_url() {
+    let dir = tempdir().unwrap();
+    let image_bytes = b"resume-png";
+    let detail = {
+        let mut book = FsDetailBook::new(dir.path()).unwrap();
+        book.put(mako_core::DetailKind::Image, image_bytes).unwrap()
+    };
+    {
+        let mut line = FsTaskLine::new(dir.path()).unwrap();
+        line.append(TaskEvent::RunStarted {
+            run_id: "run-image".into(),
+            goal: "look".into(),
+            images: vec![ImageSource::Blob {
+                mime: "image/png".into(),
+                detail: detail.clone(),
+            }],
+            run_number: 1,
+        })
+        .unwrap();
+    }
+
+    let model = Arc::new(ScriptModel::new(vec![ModelReply::text("done")]));
+    let engine = engine_with(model.clone(), dir.path());
+    let (handle, mut events) = engine.resume().await.unwrap();
+    assert_eq!(wait_for_done(&handle, &mut events).await, "done");
+
+    let expected = format!("data:image/png;base64,{}", STANDARD.encode(image_bytes));
+    {
+        let seen = model.seen.lock().unwrap();
+        let user = seen[0]
+            .iter()
+            .find(|message| message.role == "user")
+            .unwrap();
+        assert!(matches!(
+            &user.content[1],
+            ContentBlock::Image(ImageSource::Url(url)) if url == &expected
+        ));
+        assert!(!expected.contains("base64,data:"));
+    }
+
+    let envelope = handle.export(None).await.unwrap();
+    let target = tempdir().unwrap();
+    let loaded = Engine::load(
+        EngineConfig::new(target.path().join("loaded")),
+        Arc::new(ScriptModel::new(vec![ModelReply::text("unused")])),
+        ToolRegistry::new(),
+        &envelope,
+    )
+    .unwrap();
+    let entries = loaded.task_view().unwrap();
+    assert_eq!(entries.goal.as_deref(), Some("look"));
+    let loaded_book = FsDetailBook::new(target.path().join("loaded")).unwrap();
+    assert_eq!(loaded_book.get(&detail.key).unwrap(), image_bytes.to_vec());
 }

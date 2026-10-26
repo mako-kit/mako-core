@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use mako_core::model::ModelClient;
 use mako_core::{
-    builtin_registry, Decision, Engine, EngineConfig, EngineError, Event, EventStream,
+    default_registry, Decision, Engine, EngineConfig, EngineError, Event, EventStream,
     OpenAiClient, RunHandle,
 };
 
@@ -46,7 +46,7 @@ async fn run() -> Result<(), EngineError> {
     let client = OpenAiClient::new(cli.base_url, cli.api_key, cli.model)
         .with_timeout(Duration::from_secs(120));
     let model: Arc<dyn ModelClient> = Arc::new(client);
-    let tools = builtin_registry(&config.tool_config()).map_err(|err| EngineError::Io {
+    let tools = default_registry(&config.tool_config()).map_err(|err| EngineError::Io {
         path: cli.workspace.clone(),
         source: io::Error::other(err.to_string()),
     })?;

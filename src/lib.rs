@@ -7,11 +7,11 @@ pub mod engine;
 pub mod event;
 pub mod model;
 pub mod taskmemo;
-pub mod tool;
+pub mod tools;
 
 pub use engine::{Engine, EngineConfig, EngineError, EventStream, RunHandle, MAX_INLINE_BYTES};
 pub use event::{Decision, Event, EventEnvelope, RunStatus};
-pub use model::{openai::OpenAiClient, Message, ModelClient, ModelError, ModelReply, ToolCall};
+pub use model::{openai::OpenAiClient, Message, ModelClient, ModelError, ModelReply};
 pub use taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 pub use taskmemo::envelope::{
     export_taskmemo, load_taskmemo, BlobEntry, Envelope, EnvelopeError, LoadedTaskMemo,
@@ -21,7 +21,10 @@ pub use taskmemo::taskline::{
     ActionRecord, FsTaskLine, Journaled, ReplayReport, TaskEvent, TaskLine, TaskLineError,
     TaskLineWarning, TaskView,
 };
-pub use tool::builtin::fs::{ReadFileTool, WriteFileTool};
-pub use tool::builtin::http::HttpRequestTool;
-pub use tool::builtin::shell::ShellTool;
-pub use tool::{builtin_registry, Tool, ToolConfig, ToolError, ToolOutput, ToolRegistry, ToolSpec};
+pub use taskmemo::{ContentBlock, ImageError, ImageSource, LoadError, TaskInput, ToolCall};
+pub use tools::common::http::HttpRequestTool;
+pub use tools::common::read_file::ReadFileTool;
+pub use tools::common::write_file::WriteFileTool;
+pub use tools::{
+    default_registry, Tool, ToolConfig, ToolError, ToolOutput, ToolRegistry, ToolSpec,
+};
