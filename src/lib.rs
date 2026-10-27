@@ -1,8 +1,9 @@
 //! mako-core MVP.
 //!
-//! The MVP only exposes the Rust API. The host protocol and the C ABI are
-//! deliberately out of scope; see `docs/spec/mvp` for the decisions.
+//! The crate exposes the Rust API and a thin C ABI for non-Rust hosts. See
+//! `docs/spec/v3-c-abi` for the binding contract.
 
+pub mod cabi;
 pub mod engine;
 pub mod event;
 pub mod model;

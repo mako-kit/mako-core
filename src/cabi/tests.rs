@@ -1,0 +1,646 @@
+use std::collections::VecDeque;
+use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::runtime::{Builder, Runtime};
+
+use super::errors::*;
+use super::funcs::*;
+use super::handles::{MakoEngine, MakoRun};
+use crate::model::{Message, ModelClient, ModelError, ModelReply, ToolCall};
+use crate::taskmemo::detailbook::{DetailBook, DetailKind, FsDetailBook};
+use crate::taskmemo::taskline::{FsTaskLine, TaskEvent, TaskLine};
+use crate::taskmemo::ImageSource;
+use crate::{Engine, EngineConfig, Tool, ToolOutput, ToolRegistry, ToolSpec};
+
+static TEST_API_KEY: Once = Once::new();
+
+fn set_test_api_key() {
+    TEST_API_KEY.call_once(|| std::env::set_var("MAKO_API_KEY", "test-api-key"));
+}
+
+fn runtime() -> Arc<Runtime> {
+    Arc::new(Builder::new_multi_thread().enable_all().build().unwrap())
+}
+
+fn cabi_engine(
+    taskdir: &std::path::Path,
+    model: Arc<dyn ModelClient>,
+    tools: ToolRegistry,
+) -> Box<MakoEngine> {
+    let engine = Engine::new(EngineConfig::new(taskdir), model, tools).unwrap();
+    Box::new(MakoEngine {
+        engine,
+        rt: runtime(),
+    })
+}
+
+struct ScriptModel {
+    replies: Mutex<VecDeque<ModelReply>>,
+    seen: Mutex<Vec<Vec<Message>>>,
+}
+
+impl ScriptModel {
+    fn new(replies: Vec<ModelReply>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into()),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl ModelClient for ScriptModel {
+    async fn chat(
+        &self,
+        messages: &[Message],
+        _tools: &[ToolSpec],
+    ) -> Result<ModelReply, ModelError> {
+        self.seen.lock().unwrap().push(messages.to_vec());
+        Ok(self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| ModelReply::text("done")))
+    }
+}
+
+struct SlowModel;
+
+#[async_trait]
+impl ModelClient for SlowModel {
+    async fn chat(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSpec],
+    ) -> Result<ModelReply, ModelError> {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Ok(ModelReply::text("too late"))
+    }
+}
+
+struct PanicModel;
+
+#[async_trait]
+impl ModelClient for PanicModel {
+    async fn chat(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSpec],
+    ) -> Result<ModelReply, ModelError> {
+        panic!("background model panic")
+    }
+}
+
+struct ConfirmTool {
+    spec: ToolSpec,
+    calls: Arc<AtomicUsize>,
+}
+
+impl ConfirmTool {
+    fn new(calls: Arc<AtomicUsize>) -> Self {
+        Self {
+            spec: ToolSpec {
+                name: "confirm".into(),
+                description: "confirmation test tool".into(),
+                parameters: json!({"type": "object"}),
+                idempotent: true,
+            },
+            calls,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ConfirmTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn needs_confirm(&self, _args: &Value) -> bool {
+        true
+    }
+
+    async fn execute(&self, _args: Value) -> Result<ToolOutput, crate::ToolError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput::success(
+            DetailKind::Generic,
+            b"confirmed".to_vec(),
+            "confirmed",
+        ))
+    }
+}
+
+fn poll_bytes(run: *mut MakoRun, cap: usize) -> (i32, Vec<u8>, usize) {
+    let mut buffer = vec![0u8; cap];
+    let mut len = 0usize;
+    let buffer_ptr = if cap == 0 {
+        ptr::null_mut()
+    } else {
+        buffer.as_mut_ptr()
+    };
+    let code = mako_poll_event(run, buffer_ptr, cap, &mut len);
+    if code == MAKO_POLL_OK {
+        buffer.truncate(len);
+    }
+    (code, buffer, len)
+}
+
+fn parse_event(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap()
+}
+
+fn event_type(value: &Value) -> &str {
+    value["event"]["type"].as_str().unwrap()
+}
+
+fn drain_until_closed(run: *mut MakoRun) -> Vec<Value> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut events = Vec::new();
+    loop {
+        assert!(Instant::now() < deadline, "event stream did not close");
+        let (code, bytes, needed) = poll_bytes(run, 1024 * 1024);
+        match code {
+            MAKO_POLL_OK => events.push(parse_event(&bytes)),
+            MAKO_POLL_EMPTY => thread::sleep(Duration::from_millis(5)),
+            MAKO_POLL_BUFFER_TOO_SMALL => {
+                let (retry, bytes, _) = poll_bytes(run, needed);
+                assert_eq!(retry, MAKO_POLL_OK);
+                events.push(parse_event(&bytes));
+            }
+            MAKO_POLL_CLOSED => return events,
+            other => panic!("unexpected poll code: {other}"),
+        }
+    }
+}
+
+fn wait_for_event(run: *mut MakoRun, wanted: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "event {wanted} not received");
+        let (code, bytes, needed) = poll_bytes(run, 1024 * 1024);
+        match code {
+            MAKO_POLL_OK => {
+                let event = parse_event(&bytes);
+                if event_type(&event) == wanted {
+                    return event;
+                }
+            }
+            MAKO_POLL_EMPTY => thread::sleep(Duration::from_millis(5)),
+            MAKO_POLL_BUFFER_TOO_SMALL => {
+                let (retry, bytes, _) = poll_bytes(run, needed);
+                assert_eq!(retry, MAKO_POLL_OK);
+                let event = parse_event(&bytes);
+                if event_type(&event) == wanted {
+                    return event;
+                }
+            }
+            MAKO_POLL_CLOSED => panic!("event stream closed before {wanted}"),
+            other => panic!("unexpected poll code: {other}"),
+        }
+    }
+}
+
+fn read_last_error() -> String {
+    let mut len = 0usize;
+    assert_eq!(
+        mako_last_error(ptr::null_mut(), 0, &mut len),
+        MAKO_ERR_BUFFER_TOO_SMALL
+    );
+    let mut bytes = vec![0u8; len];
+    assert_eq!(
+        mako_last_error(bytes.as_mut_ptr(), bytes.len(), &mut len),
+        MAKO_OK
+    );
+    bytes.truncate(len);
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn create_returns_null_on_failure_and_creates_an_idle_engine() {
+    set_test_api_key();
+    let temp = TempDir::new().unwrap();
+    let invalid = b"{not json";
+    let mut engine = 1usize as *mut MakoEngine;
+    assert_eq!(
+        mako_engine_create(invalid.as_ptr(), invalid.len(), &mut engine),
+        MAKO_ERR_INVALID_ARG
+    );
+    assert!(engine.is_null());
+    assert!(read_last_error().contains("invalid config JSON"));
+
+    let config = json!({
+        "taskdir": temp.path().join("task").to_string_lossy(),
+        "base_url": "http://127.0.0.1:1/v1",
+        "model": "fake"
+    })
+    .to_string();
+    assert_eq!(
+        mako_engine_create(config.as_ptr(), config.len(), &mut engine),
+        MAKO_OK
+    );
+    assert!(!engine.is_null());
+    assert_eq!(mako_task_status(engine), MAKO_STATUS_IDLE);
+    mako_engine_destroy(engine);
+}
+
+#[test]
+fn submit_continue_and_resume_use_the_core_entry_points() {
+    let temp = TempDir::new().unwrap();
+    let taskdir = temp.path().join("task");
+    let model = ScriptModel::new(vec![ModelReply::text("first"), ModelReply::text("second")]);
+    let engine = Box::into_raw(cabi_engine(&taskdir, model.clone(), ToolRegistry::new()));
+
+    let mut run = ptr::null_mut();
+    assert_eq!(
+        mako_submit(
+            engine,
+            b"first goal".as_ptr(),
+            b"first goal".len(),
+            &mut run
+        ),
+        MAKO_OK
+    );
+    let events = drain_until_closed(run);
+    assert_eq!(event_type(events.last().unwrap()), "done");
+    assert_eq!(events.last().unwrap()["event"]["answer"], "first");
+    assert_eq!(mako_task_status(engine), MAKO_STATUS_DONE);
+    mako_run_destroy(run);
+
+    run = ptr::null_mut();
+    assert_eq!(
+        mako_submit(engine, b"again".as_ptr(), 5, &mut run),
+        MAKO_ERR_STATE_MISUSE
+    );
+    assert!(run.is_null());
+    assert!(read_last_error().contains("continue_task"));
+
+    assert_eq!(
+        mako_continue_task(
+            engine,
+            b"second goal".as_ptr(),
+            b"second goal".len(),
+            &mut run
+        ),
+        MAKO_OK
+    );
+    let events = drain_until_closed(run);
+    assert_eq!(events.last().unwrap()["event"]["answer"], "second");
+    mako_run_destroy(run);
+    mako_engine_destroy(engine);
+
+    let empty_taskdir = temp.path().join("empty");
+    let engine = Box::into_raw(cabi_engine(
+        &empty_taskdir,
+        ScriptModel::new(Vec::new()),
+        ToolRegistry::new(),
+    ));
+    assert_eq!(
+        mako_continue_task(engine, b"goal".as_ptr(), 4, &mut run),
+        MAKO_ERR_STATE_MISUSE
+    );
+    assert!(run.is_null());
+    mako_engine_destroy(engine);
+
+    let resume_taskdir = temp.path().join("resume");
+    {
+        let mut line = FsTaskLine::new(&resume_taskdir).unwrap();
+        line.append(TaskEvent::RunStarted {
+            run_id: "run-resume".into(),
+            goal: "resume me".into(),
+            images: Vec::new(),
+            run_number: 1,
+        })
+        .unwrap();
+        line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
+    }
+    let engine = Box::into_raw(cabi_engine(
+        &resume_taskdir,
+        ScriptModel::new(vec![ModelReply::text("resumed")]),
+        ToolRegistry::new(),
+    ));
+    assert_eq!(mako_task_status(engine), MAKO_STATUS_RUNNING);
+    assert_eq!(mako_resume(engine, &mut run), MAKO_OK);
+    let events = drain_until_closed(run);
+    assert_eq!(events.last().unwrap()["event"]["answer"], "resumed");
+    assert_eq!(mako_task_status(engine), MAKO_STATUS_DONE);
+    mako_run_destroy(run);
+    mako_engine_destroy(engine);
+}
+
+#[test]
+fn poll_is_non_blocking_and_buffer_too_small_retains_the_event() {
+    let temp = TempDir::new().unwrap();
+    let engine = Box::into_raw(cabi_engine(
+        &temp.path().join("task"),
+        Arc::new(SlowModel),
+        ToolRegistry::new(),
+    ));
+    let mut run = ptr::null_mut();
+    assert_eq!(mako_submit(engine, b"wait".as_ptr(), 4, &mut run), MAKO_OK);
+
+    let (code, _, _) = poll_bytes(run, 4096);
+    assert_eq!(code, MAKO_POLL_EMPTY);
+    assert_eq!(mako_cancel(run), MAKO_OK);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let required;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "cancellation event did not arrive"
+        );
+        let (code, _, needed) = poll_bytes(run, 1);
+        match code {
+            MAKO_POLL_BUFFER_TOO_SMALL => {
+                required = needed;
+                break;
+            }
+            MAKO_POLL_EMPTY => thread::sleep(Duration::from_millis(5)),
+            other => panic!("expected buffer-too-small, got {other}"),
+        }
+    }
+    assert!(required > 1);
+    let (code, bytes, _) = poll_bytes(run, required);
+    assert_eq!(code, MAKO_POLL_OK);
+    let event = parse_event(&bytes);
+    assert_eq!(event_type(&event), "error");
+    assert_eq!(event["event"]["message"], "run cancelled");
+
+    loop {
+        let (code, _, _) = poll_bytes(run, 4096);
+        match code {
+            MAKO_POLL_CLOSED => break,
+            MAKO_POLL_EMPTY => thread::sleep(Duration::from_millis(5)),
+            other => panic!("expected closed, got {other}"),
+        }
+    }
+    assert_eq!(mako_task_status(engine), MAKO_STATUS_CANCELLED);
+    mako_run_destroy(run);
+    mako_engine_destroy(engine);
+}
+
+fn decide_confirmation(decision_code: i32, expected_calls: usize) {
+    let temp = TempDir::new().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.register(ConfirmTool::new(calls.clone())).unwrap();
+    let model = ScriptModel::new(vec![
+        ModelReply::calls(vec![ToolCall::new("call-1", "confirm", json!({}))]),
+        ModelReply::text("finished"),
+    ]);
+    let engine = Box::into_raw(cabi_engine(&temp.path().join("task"), model, tools));
+    let mut run = ptr::null_mut();
+    assert_eq!(
+        mako_submit(engine, b"confirm".as_ptr(), 7, &mut run),
+        MAKO_OK
+    );
+    let event = wait_for_event(run, "need_confirm");
+    let call_id = event["event"]["call_id"].as_str().unwrap();
+    assert_eq!(
+        mako_decide(run, call_id.as_ptr(), call_id.len(), 99),
+        MAKO_ERR_INVALID_ARG
+    );
+    assert_eq!(
+        mako_decide(run, call_id.as_ptr(), call_id.len(), decision_code),
+        MAKO_OK
+    );
+    let events = drain_until_closed(run);
+    assert_eq!(event_type(events.last().unwrap()), "done");
+    assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+    mako_run_destroy(run);
+    mako_engine_destroy(engine);
+}
+
+#[test]
+fn decide_approves_and_rejects_through_the_control_plane() {
+    decide_confirmation(MAKO_DECISION_APPROVE, 1);
+    decide_confirmation(MAKO_DECISION_REJECT, 0);
+}
+
+#[test]
+fn ffi_guard_converts_an_entry_panic_to_a_readable_error() {
+    let code = ffi_guard(|| panic!("entry panic"));
+    assert_eq!(code, MAKO_ERR_PANIC);
+    assert!(last_error().unwrap().contains("panic"));
+}
+
+#[test]
+fn background_panic_closes_without_a_terminal_event_and_poisoning_is_recoverable() {
+    let temp = TempDir::new().unwrap();
+    let taskdir = temp.path().join("task");
+    let engine = Box::into_raw(cabi_engine(
+        &taskdir,
+        Arc::new(PanicModel),
+        ToolRegistry::new(),
+    ));
+    let mut run = ptr::null_mut();
+    assert_eq!(mako_submit(engine, b"panic".as_ptr(), 5, &mut run), MAKO_OK);
+    let events = drain_until_closed(run);
+    assert!(
+        events.is_empty(),
+        "panic must not synthesize a terminal event"
+    );
+    assert_eq!(mako_task_status(engine), MAKO_STATUS_RUNNING);
+
+    let mut second_run = 1usize as *mut MakoRun;
+    assert_eq!(
+        mako_submit(engine, b"retry".as_ptr(), 5, &mut second_run),
+        MAKO_ERR_STATE_MISUSE
+    );
+    assert!(second_run.is_null());
+    assert!(read_last_error().contains("already active"));
+
+    mako_run_destroy(run);
+    mako_engine_destroy(engine);
+
+    let recovered = Box::into_raw(cabi_engine(
+        &taskdir,
+        ScriptModel::new(vec![ModelReply::text("recovered")]),
+        ToolRegistry::new(),
+    ));
+    assert_eq!(mako_task_status(recovered), MAKO_STATUS_RUNNING);
+    assert_eq!(mako_resume(recovered, &mut run), MAKO_OK);
+    let events = drain_until_closed(run);
+    assert_eq!(events.last().unwrap()["event"]["answer"], "recovered");
+    mako_run_destroy(run);
+    mako_engine_destroy(recovered);
+}
+
+fn export_envelope(engine: *mut MakoEngine) -> String {
+    let mut len = 0usize;
+    assert_eq!(
+        mako_export(engine, MAKO_EXPORT_ALL, ptr::null_mut(), 0, &mut len),
+        MAKO_ERR_BUFFER_TOO_SMALL
+    );
+    let mut bytes = vec![0u8; len];
+    assert_eq!(
+        mako_export(
+            engine,
+            MAKO_EXPORT_ALL,
+            bytes.as_mut_ptr(),
+            bytes.len(),
+            &mut len
+        ),
+        MAKO_OK
+    );
+    bytes.truncate(len);
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn export_and_load_round_trip_through_the_c_abi() {
+    set_test_api_key();
+    let temp = TempDir::new().unwrap();
+    let source = Box::into_raw(cabi_engine(
+        &temp.path().join("source"),
+        ScriptModel::new(vec![ModelReply::text("exported")]),
+        ToolRegistry::new(),
+    ));
+    let mut run = ptr::null_mut();
+    assert_eq!(mako_submit(source, b"go".as_ptr(), 2, &mut run), MAKO_OK);
+    drain_until_closed(run);
+    mako_run_destroy(run);
+    let envelope = export_envelope(source);
+    mako_engine_destroy(source);
+
+    let target = temp.path().join("loaded");
+    let config = json!({
+        "taskdir": target.to_string_lossy(),
+        "base_url": "http://127.0.0.1:1/v1",
+        "model": "fake"
+    })
+    .to_string();
+    let mut loaded = ptr::null_mut();
+    assert_eq!(
+        mako_load(
+            config.as_ptr(),
+            config.len(),
+            envelope.as_ptr(),
+            envelope.len(),
+            &mut loaded
+        ),
+        MAKO_OK
+    );
+    assert_eq!(mako_task_status(loaded), MAKO_STATUS_DONE);
+    assert_eq!(export_envelope(loaded), envelope);
+    mako_engine_destroy(loaded);
+}
+
+fn image_running_taskdir(taskdir: &std::path::Path) -> crate::taskmemo::envelope::Envelope {
+    let mut line = FsTaskLine::new(taskdir).unwrap();
+    let mut book = FsDetailBook::new(taskdir).unwrap();
+    let image = book.put(DetailKind::Image, b"png-bytes").unwrap();
+    line.append(TaskEvent::RunStarted {
+        run_id: "run-image".into(),
+        goal: "look at this".into(),
+        images: vec![ImageSource::Blob {
+            mime: "image/png".into(),
+            detail: image,
+        }],
+        run_number: 1,
+    })
+    .unwrap();
+    line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
+    crate::taskmemo::envelope::export_taskmemo(&line, &book, None).unwrap()
+}
+
+fn resume_image_task(taskdir: &std::path::Path, image_support: bool) -> String {
+    let config = json!({
+        "taskdir": taskdir.to_string_lossy(),
+        "base_url": "http://127.0.0.1:1/v1",
+        "model": "fake",
+        "image_support": image_support
+    })
+    .to_string();
+    let mut engine = ptr::null_mut();
+    assert_eq!(
+        mako_engine_create(config.as_ptr(), config.len(), &mut engine),
+        MAKO_OK
+    );
+    assert_eq!(mako_task_status(engine), MAKO_STATUS_RUNNING);
+    let mut run = ptr::null_mut();
+    assert_eq!(mako_resume(engine, &mut run), MAKO_OK);
+    let events = drain_until_closed(run);
+    let message = events
+        .iter()
+        .find(|event| event_type(event) == "error")
+        .and_then(|event| event["event"]["message"].as_str())
+        .expect("model failure should be reported as Event::Error")
+        .to_owned();
+    mako_run_destroy(run);
+    mako_engine_destroy(engine);
+    message
+}
+
+#[test]
+fn image_taskmemo_loads_and_resumes_when_image_support_is_enabled() {
+    set_test_api_key();
+    let temp = TempDir::new().unwrap();
+    let disabled_taskdir = temp.path().join("task-disabled");
+    image_running_taskdir(&disabled_taskdir);
+    let taskdir = temp.path().join("task");
+    let envelope = image_running_taskdir(&taskdir).to_json().unwrap();
+
+    let loaded_config = json!({
+        "taskdir": temp.path().join("loaded-image").to_string_lossy(),
+        "base_url": "http://127.0.0.1:1/v1",
+        "model": "fake",
+        "image_support": false
+    })
+    .to_string();
+    let mut loaded = ptr::null_mut();
+    assert_eq!(
+        mako_load(
+            loaded_config.as_ptr(),
+            loaded_config.len(),
+            envelope.as_ptr(),
+            envelope.len(),
+            &mut loaded
+        ),
+        MAKO_OK
+    );
+    assert_eq!(mako_task_status(loaded), MAKO_STATUS_RUNNING);
+    mako_engine_destroy(loaded);
+
+    let disabled_error = resume_image_task(&disabled_taskdir, false);
+    assert!(disabled_error.contains("does not support image input"));
+
+    let enabled_error = resume_image_task(&taskdir, true);
+    assert!(!enabled_error.contains("does not support image input"));
+}
+
+#[test]
+fn config_exposes_only_the_documented_engine_and_model_fields() {
+    set_test_api_key();
+    let temp = TempDir::new().unwrap();
+    let config = json!({
+        "taskdir": temp.path().to_string_lossy(),
+        "workspace_root": temp.path().join("workspace").to_string_lossy(),
+        "system_prompt": "system",
+        "max_turns": 3,
+        "model_timeout_ms": 1000,
+        "tool_timeout_ms": 1000,
+        "max_output_bytes": 1024,
+        "decision_timeout_ms": 1000,
+        "base_url": "http://127.0.0.1:1/v1",
+        "model": "fake",
+        "image_support": true
+    });
+    let raw = config.to_string();
+    let mut engine = ptr::null_mut();
+    assert_eq!(
+        mako_engine_create(raw.as_ptr(), raw.len(), &mut engine),
+        MAKO_OK
+    );
+    assert_eq!(mako_task_status(engine), MAKO_STATUS_IDLE);
+    assert!(!raw.contains("api_key"));
+    mako_engine_destroy(engine);
+}

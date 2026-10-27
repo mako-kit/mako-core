@@ -5,6 +5,9 @@ edition = "2021"
 description = "Minimal verifiable agent kernel for Mako"
 license = "MIT"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
