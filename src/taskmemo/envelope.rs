@@ -17,7 +17,8 @@ use crate::taskmemo::detailbook::{DetailBook, DetailError, DetailRef, FsDetailBo
 use crate::taskmemo::taskline::{FsTaskLine, Journaled, TaskEvent, TaskLine, TaskLineError};
 use crate::taskmemo::types::ImageSource;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+pub const SUPPORTED_SCHEMA_VERSIONS: &[u32] = &[1, 2];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -185,7 +186,7 @@ pub fn load_taskmemo(
     taskdir: impl Into<PathBuf>,
     envelope: &Envelope,
 ) -> Result<LoadedTaskMemo, EnvelopeError> {
-    if envelope.schema_version != SCHEMA_VERSION {
+    if !SUPPORTED_SCHEMA_VERSIONS.contains(&envelope.schema_version) {
         return Err(EnvelopeError::UnsupportedSchema(envelope.schema_version));
     }
 
@@ -465,6 +466,20 @@ mod tests {
             load_taskmemo(target.path().join("loaded"), &envelope),
             Err(EnvelopeError::UnsupportedSchema(_))
         ));
+    }
+
+    #[test]
+    fn v1_envelopes_remain_loadable() {
+        let (_source_dir, line, book, _detail) = source_with_detail();
+        let mut envelope = export_taskmemo(&line, &book, None).unwrap();
+        assert_eq!(envelope.schema_version, SCHEMA_VERSION);
+        envelope.schema_version = 1;
+
+        let target = tempdir().unwrap();
+        let loaded = load_taskmemo(target.path().join("loaded"), &envelope).unwrap();
+        let view = TaskView::from_journal(&loaded.taskline.replay().unwrap());
+        assert_eq!(view.status, RunStatus::Done);
+        assert_eq!(view.done.as_deref(), Some("done"));
     }
 
     #[test]

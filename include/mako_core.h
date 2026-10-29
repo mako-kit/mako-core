@@ -85,6 +85,16 @@ enum MakoDecisionCode {
  *   "image_support": false                        // optional; set true before
  *                                                 // resuming a journaled task
  *                                                 // whose history contains images
+ *   "approval_mode": "on-request",                // read-only | on-request | full-access
+ *   "allowed_tools": ["read_file"],                // optional; empty means all
+ *   "read_paths": ["/workspace"],                  // optional; defaults to workspace + system reads
+ *   "write_paths": ["/workspace"],                 // optional; defaults to workspace
+ *   "cred_denylist": ["/home/me/.ssh"],            // optional credential paths
+ *   "shell_allow_network": false,                  // optional; default false
+ *   "http_allow_ips": ["203.0.113.0/24"],           // optional IP/CIDR allowlist
+ *   "escape_hatch_tools": ["shell"],               // optional; always asks, skips OS sandbox
+ *   "worker_path": "/path/to/mako-worker",         // optional; default searches host dir
+ *   "host_sandbox": "none"                         // none | delegated | full_responsibility
  * }
  *
  * On failure, returns a negative code and writes NULL to *out_engine. On

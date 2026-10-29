@@ -51,6 +51,13 @@ pub enum TaskEvent {
         call_id: String,
         decision: Decision,
     },
+    EscapeHatchUsed {
+        turn_id: u32,
+        call_id: String,
+        tool: String,
+        reason: String,
+        decision: Decision,
+    },
     ToolResulted {
         turn_id: u32,
         call_id: String,
@@ -133,7 +140,7 @@ impl TaskView {
                         call_names.insert(call.call_id.clone(), call.name.clone());
                     }
                 }
-                TaskEvent::ConfirmationDecision { .. } => {}
+                TaskEvent::ConfirmationDecision { .. } | TaskEvent::EscapeHatchUsed { .. } => {}
                 TaskEvent::ToolResulted {
                     turn_id,
                     call_id,

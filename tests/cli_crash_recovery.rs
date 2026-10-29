@@ -48,6 +48,8 @@ fn kill9_recovery_executes_a_pending_action_once() {
         "test",
         "--model",
         "fake",
+        "--host-sandbox",
+        "delegated",
     ];
 
     let mut crashed = Command::new(binary)

@@ -10,7 +10,8 @@ use mako_core::taskmemo::detailbook::{DetailBook, FsDetailBook};
 use mako_core::taskmemo::taskline::{FsTaskLine, TaskEvent, TaskLine};
 use mako_core::{
     ContentBlock, Decision, DetailKind, Engine, EngineConfig, EngineError, Event, ImageSource,
-    LoadError, RunStatus, TaskInput, Tool, ToolCall, ToolOutput, ToolRegistry, ToolSpec,
+    LoadError, RunStatus, TaskInput, Tool, ToolCall, ToolEffect, ToolOutput, ToolRegistry,
+    ToolSpec,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -75,8 +76,8 @@ impl Tool for EchoTool {
         &self.spec
     }
 
-    fn needs_confirm(&self, _args: &serde_json::Value) -> bool {
-        false
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
 
     async fn execute(&self, _args: serde_json::Value) -> Result<ToolOutput, mako_core::ToolError> {

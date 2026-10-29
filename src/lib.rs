@@ -27,5 +27,6 @@ pub use tools::common::http::HttpRequestTool;
 pub use tools::common::read_file::ReadFileTool;
 pub use tools::common::write_file::WriteFileTool;
 pub use tools::{
-    default_registry, Tool, ToolConfig, ToolError, ToolOutput, ToolRegistry, ToolSpec,
+    default_profile, default_registry, validate_profile, ApprovalMode, HostSandbox, Profile, Tool,
+    ToolConfig, ToolEffect, ToolError, ToolOutput, ToolRegistry, ToolSpec,
 };

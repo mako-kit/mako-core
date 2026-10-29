@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 
 use crate::taskmemo::detailbook::DetailKind;
-use crate::tools::{Tool, ToolConfig, ToolError, ToolOutput, ToolSpec};
+use crate::tools::{Tool, ToolConfig, ToolEffect, ToolError, ToolOutput, ToolSpec};
 
 pub struct ShellTool {
     spec: ToolSpec,
@@ -42,8 +42,8 @@ impl Tool for ShellTool {
         &self.spec
     }
 
-    fn needs_confirm(&self, _args: &Value) -> bool {
-        true
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Shell
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError> {

@@ -1,27 +1,34 @@
 //! HTTP request tool.
 
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use ipnet::IpNet;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use reqwest::Method;
+use reqwest::{Method, Url};
 use serde_json::{json, Map, Value};
+use tokio::net::lookup_host;
 
 use crate::taskmemo::detailbook::DetailKind;
-use crate::tools::{Tool, ToolConfig, ToolError, ToolOutput, ToolSpec};
+use crate::tools::{Tool, ToolConfig, ToolEffect, ToolError, ToolOutput, ToolSpec};
 
 pub struct HttpRequestTool {
     spec: ToolSpec,
-    client: reqwest::Client,
     max_output_bytes: usize,
+    timeout: Duration,
+    allow_ips: Vec<IpNet>,
 }
 
 impl HttpRequestTool {
     pub fn new(config: ToolConfig) -> Result<Self, ToolError> {
-        let client = reqwest::Client::builder()
-            .timeout(config.timeout.max(Duration::from_secs(1)))
-            .build()
-            .map_err(|err| ToolError::failed("http_request", err.to_string()))?;
+        Self::new_confined(config, Vec::new())
+    }
+
+    /// Build the network tool used inside the HTTP worker. The allowlist is
+    /// immutable for the worker and is applied after DNS resolution, before
+    /// reqwest is allowed to connect.
+    pub fn new_confined(config: ToolConfig, allow_ips: Vec<IpNet>) -> Result<Self, ToolError> {
         Ok(Self {
             spec: ToolSpec {
                 name: "http_request".into(),
@@ -38,9 +45,65 @@ impl HttpRequestTool {
                 }),
                 idempotent: false,
             },
-            client,
             max_output_bytes: config.max_output_bytes,
+            timeout: config.timeout.max(Duration::from_secs(1)),
+            allow_ips,
         })
+    }
+
+    async fn client_for(&self, url: &Url) -> Result<reqwest::Client, ToolError> {
+        let host = url
+            .host_str()
+            .ok_or_else(|| ToolError::invalid("http_request", "URL has no host"))?;
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| ToolError::invalid("http_request", "URL has no port"))?;
+
+        let resolved = if let Ok(ip) = host.parse::<IpAddr>() {
+            vec![ip]
+        } else {
+            lookup_host((host, port))
+                .await
+                .map_err(|err| {
+                    ToolError::failed("http_request", format!("DNS resolution failed: {err}"))
+                })?
+                .map(|addr| addr.ip())
+                .collect()
+        };
+        if resolved.is_empty() {
+            return Err(ToolError::failed(
+                "http_request",
+                "DNS resolution returned no addresses",
+            ));
+        }
+        if self.allow_ips.is_empty() {
+            return Err(ToolError::PermissionDenied {
+                tool: "http_request".into(),
+                message: "http allowlist is empty".into(),
+            });
+        }
+        for ip in &resolved {
+            if !self.allow_ips.iter().any(|network| network.contains(ip)) {
+                return Err(ToolError::PermissionDenied {
+                    tool: "http_request".into(),
+                    message: format!("resolved IP `{ip}` is not in http_allow_ips"),
+                });
+            }
+        }
+
+        let pinned = resolved[0];
+        let builder = reqwest::Client::builder()
+            .timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        let builder = if host.parse::<IpAddr>().is_ok() {
+            builder
+        } else {
+            builder.resolve(host, SocketAddr::new(pinned, port))
+        };
+        builder
+            .build()
+            .map_err(|err| ToolError::failed("http_request", err.to_string()))
     }
 }
 
@@ -50,8 +113,8 @@ impl Tool for HttpRequestTool {
         &self.spec
     }
 
-    fn needs_confirm(&self, _args: &Value) -> bool {
-        true
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Network
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError> {
@@ -68,7 +131,16 @@ impl Tool for HttpRequestTool {
             )
         })?;
 
-        let mut request = self.client.request(method.clone(), &url);
+        let parsed = Url::parse(&url)
+            .map_err(|err| ToolError::invalid("http_request", format!("invalid URL: {err}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ToolError::PermissionDenied {
+                tool: "http_request".into(),
+                message: "only http(s) URLs are allowed".into(),
+            });
+        }
+        let client = self.client_for(&parsed).await?;
+        let mut request = client.request(method.clone(), parsed);
         if let Some(headers) = args.get("headers") {
             request = request.headers(headers_value(headers)?);
         }
@@ -154,4 +226,84 @@ fn headers_json(headers: &HeaderMap) -> Value {
         );
     }
     Value::Object(object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::Tool;
+    use std::path::Path;
+    use std::str::FromStr;
+    use tempfile::tempdir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn config(root: &Path) -> ToolConfig {
+        ToolConfig {
+            workspace_root: root.to_path_buf(),
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 1024,
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_allowlist_rejects_before_connect() {
+        let dir = tempdir().unwrap();
+        let tool = HttpRequestTool::new_confined(config(dir.path()), Vec::new()).unwrap();
+        let err = tool
+            .execute(json!({"url": "http://127.0.0.1:9/"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("allowlist is empty"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires permission to bind a loopback test server"]
+    async fn allowlisted_resolved_ip_is_reachable() {
+        let dir = tempdir().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ok"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&server)
+            .await;
+        let allow = vec![IpNet::from_str("127.0.0.1/32").unwrap()];
+        let tool = HttpRequestTool::new_confined(config(dir.path()), allow).unwrap();
+        let output = tool
+            .execute(json!({"url": format!("{}/ok", server.uri())}))
+            .await
+            .unwrap();
+        assert!(!output.is_error);
+        assert_eq!(output.content, b"ok");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires permission to bind a loopback test server"]
+    async fn redirects_are_failures_and_are_not_followed() {
+        let dir = tempdir().unwrap();
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/target"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("followed"))
+            .mount(&target)
+            .await;
+        let redirector = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/start"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/target", target.uri())),
+            )
+            .mount(&redirector)
+            .await;
+        let allow = vec![IpNet::from_str("127.0.0.1/32").unwrap()];
+        let tool = HttpRequestTool::new_confined(config(dir.path()), allow).unwrap();
+        let output = tool
+            .execute(json!({"url": format!("{}/start", redirector.uri())}))
+            .await
+            .unwrap();
+        assert!(output.is_error);
+        assert_eq!(output.metadata["status"], 302);
+        assert_ne!(output.content, b"followed");
+    }
 }

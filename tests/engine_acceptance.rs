@@ -10,7 +10,7 @@ use mako_core::taskmemo::detailbook::{DetailBook, FsDetailBook};
 use mako_core::taskmemo::taskline::{FsTaskLine, TaskEvent, TaskLine};
 use mako_core::{
     ContentBlock, Decision, Engine, EngineConfig, Event, ImageError, ImageSource, RunStatus,
-    TaskInput, Tool, ToolOutput, ToolRegistry, ToolSpec,
+    TaskInput, Tool, ToolEffect, ToolOutput, ToolRegistry, ToolSpec,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -92,8 +92,8 @@ impl Tool for CountingTool {
         &self.spec
     }
 
-    fn needs_confirm(&self, _args: &Value) -> bool {
-        false
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
 
     async fn execute(&self, _args: Value) -> Result<ToolOutput, mako_core::ToolError> {
@@ -155,8 +155,8 @@ impl Tool for EchoTool {
         &self.spec
     }
 
-    fn needs_confirm(&self, _args: &Value) -> bool {
-        false
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
 
     async fn execute(&self, _args: Value) -> Result<ToolOutput, mako_core::ToolError> {
@@ -176,12 +176,42 @@ fn engine_with(model: Arc<ScriptModel>, taskdir: &std::path::Path) -> Engine {
 
 fn builtin_engine(
     model: Arc<dyn ModelClient>,
-    taskdir: &std::path::Path,
+    root: &std::path::Path,
     workspace: &std::path::Path,
 ) -> Engine {
-    let config = EngineConfig::new(taskdir).with_workspace_root(workspace);
+    let mut config = EngineConfig::new(root.join("task")).with_workspace_root(workspace);
+    config.worker_path = Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_mako-worker")));
+    config.profile.host_sandbox = mako_core::HostSandbox::Delegated;
     let tools = mako_core::default_registry(&config.tool_config()).unwrap();
     Engine::new(config, model, tools).unwrap()
+}
+
+#[cfg(unix)]
+fn fake_success_worker(root: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = root.join("mako-worker-fake");
+    let response = json!({
+        "protocol_version": 1,
+        "worker_version": env!("CARGO_PKG_VERSION"),
+        "outcome": {
+            "status": "ok",
+            "content_base64": "",
+            "kind": "generic",
+            "is_error": false,
+            "summary": "fake worker",
+            "metadata": null
+        }
+    });
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{}'\n", response),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    path
 }
 
 async fn wait_for_done(
@@ -480,6 +510,168 @@ async fn approving_a_write_executes_the_real_tool() {
         .any(|action| action.call_id == "c1" && !action.is_error));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn escape_hatch_is_audited_between_decision_and_result() {
+    for decision in [Decision::Approve, Decision::Reject] {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let taskdir = dir.path().join("task");
+        let model = Arc::new(ScriptModel::new(vec![
+            ModelReply {
+                text: None,
+                tool_calls: vec![ToolCall::new(
+                    "c1",
+                    "write_file",
+                    json!({"path": "out.txt", "content": "hello"}),
+                )],
+            },
+            ModelReply::text("finished"),
+        ]));
+        let mut config = EngineConfig::new(&taskdir).with_workspace_root(&workspace);
+        config.worker_path = Some(fake_success_worker(dir.path()));
+        config.profile.escape_hatch_tools = vec!["write_file".into()];
+        let tools = mako_core::default_registry(&config.tool_config()).unwrap();
+        let engine = Engine::new(config, model, tools).unwrap();
+        let (handle, mut events) = engine.submit("write".into()).await.unwrap();
+        while let Some(envelope) = events.recv().await {
+            match envelope.event {
+                Event::NeedConfirm { call_id, .. } => {
+                    handle.decide(&call_id, decision).await.unwrap();
+                }
+                Event::Done { .. } => break,
+                _ => {}
+            }
+        }
+
+        let entries = FsTaskLine::new(&taskdir).unwrap().replay().unwrap();
+        let decision_pos = entries
+            .iter()
+            .position(|entry| {
+                matches!(&entry.event, TaskEvent::ConfirmationDecision { call_id, .. } if call_id == "c1")
+            })
+            .unwrap();
+        let escape_pos = entries
+            .iter()
+            .position(|entry| {
+                matches!(&entry.event, TaskEvent::EscapeHatchUsed { call_id, .. } if call_id == "c1")
+            })
+            .unwrap();
+        let result_pos = entries
+            .iter()
+            .position(|entry| {
+                matches!(&entry.event, TaskEvent::ToolResulted { call_id, .. } if call_id == "c1")
+            })
+            .unwrap();
+        assert!(decision_pos < escape_pos && escape_pos < result_pos);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(&entry.event, TaskEvent::EscapeHatchUsed { call_id, .. } if call_id == "c1"))
+                .count(),
+            1
+        );
+        let result_is_error = entries.iter().find_map(|entry| match &entry.event {
+            TaskEvent::ToolResulted {
+                call_id, is_error, ..
+            } if call_id == "c1" => Some(*is_error),
+            _ => None,
+        });
+        assert_eq!(result_is_error, Some(decision == Decision::Reject));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn on_request_remembers_write_but_asks_for_each_shell() {
+    let dir = tempdir().unwrap();
+    let taskdir = dir.path().join("task");
+    let workspace = dir.path().join("workspace");
+    let model = Arc::new(ScriptModel::new(vec![
+        ModelReply::calls(vec![ToolCall::new(
+            "w1",
+            "write_file",
+            json!({"path": "a.txt", "content": "a"}),
+        )]),
+        ModelReply::calls(vec![ToolCall::new(
+            "w2",
+            "write_file",
+            json!({"path": "b.txt", "content": "b"}),
+        )]),
+        ModelReply::calls(vec![ToolCall::new(
+            "s1",
+            "shell",
+            json!({"command": "true"}),
+        )]),
+        ModelReply::calls(vec![ToolCall::new(
+            "s2",
+            "shell",
+            json!({"command": "true"}),
+        )]),
+        ModelReply::text("done"),
+    ]));
+    let mut config = EngineConfig::new(&taskdir).with_workspace_root(&workspace);
+    config.worker_path = Some(fake_success_worker(dir.path()));
+    config.profile.host_sandbox = mako_core::HostSandbox::Delegated;
+    let tools = mako_core::default_registry(&config.tool_config()).unwrap();
+    let engine = Engine::new(config, model, tools).unwrap();
+    let (handle, mut events) = engine.submit("run".into()).await.unwrap();
+    let mut confirmations = 0;
+    while let Some(envelope) = events.recv().await {
+        match envelope.event {
+            Event::NeedConfirm { call_id, .. } => {
+                confirmations += 1;
+                handle.decide(&call_id, Decision::Approve).await.unwrap();
+            }
+            Event::Done { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(confirmations, 3);
+    let view = engine.task_view().unwrap();
+    assert_eq!(view.actions.len(), 4);
+    assert!(view.actions.iter().all(|action| !action.is_error));
+}
+
+#[tokio::test]
+async fn read_only_mode_rejects_side_effects_and_journals_the_result() {
+    let dir = tempdir().unwrap();
+    let taskdir = dir.path().join("task");
+    let workspace = dir.path().join("workspace");
+    let model = Arc::new(ScriptModel::new(vec![
+        ModelReply::calls(vec![ToolCall::new(
+            "c1",
+            "write_file",
+            json!({"path": "out.txt", "content": "no"}),
+        )]),
+        ModelReply::text("finished"),
+    ]));
+    let mut config = EngineConfig::new(&taskdir).with_workspace_root(&workspace);
+    config.profile.approval_mode = mako_core::ApprovalMode::ReadOnly;
+    let tools = mako_core::default_registry(&config.tool_config()).unwrap();
+    let engine = Engine::new(config, model, tools).unwrap();
+    let (_handle, mut events) = engine.submit("write".into()).await.unwrap();
+    let mut rejected = false;
+    while let Some(envelope) = events.recv().await {
+        match envelope.event {
+            Event::NeedConfirm { .. } => panic!("read-only mode must not ask"),
+            Event::ActionResult {
+                is_error, summary, ..
+            } if summary == "user rejected" => {
+                assert!(is_error);
+                rejected = true;
+            }
+            Event::Done { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(rejected);
+    assert!(!workspace.join("out.txt").exists());
+    assert!(engine.task_view().unwrap().actions.iter().any(|action| {
+        action.call_id == "c1" && action.detail.kind == mako_core::DetailKind::Rejected
+    }));
+}
+
 #[tokio::test]
 async fn cancel_while_waiting_for_confirmation_finishes_the_run() {
     let dir = tempdir().unwrap();
@@ -524,7 +716,8 @@ async fn confirmation_timeout_marks_the_run_interrupted() {
             json!({"path": "out.txt", "content": "never"}),
         )],
     }]));
-    let mut config = EngineConfig::new(dir.path()).with_workspace_root(workspace.clone());
+    let mut config =
+        EngineConfig::new(dir.path().join("task")).with_workspace_root(workspace.clone());
     config.decision_timeout = std::time::Duration::from_millis(25);
     let tools = mako_core::default_registry(&config.tool_config()).unwrap();
     let engine = Engine::new(config, model, tools).unwrap();

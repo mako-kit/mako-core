@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::Read;
 
 use crate::taskmemo::detailbook::DetailKind;
-use crate::tools::{Tool, ToolConfig, ToolError, ToolOutput, ToolSpec};
+use crate::tools::{Tool, ToolConfig, ToolEffect, ToolError, ToolOutput, ToolSpec};
 
 use super::{required_string, resolve_existing};
 
@@ -41,8 +41,8 @@ impl Tool for ReadFileTool {
         &self.spec
     }
 
-    fn needs_confirm(&self, _args: &Value) -> bool {
-        false
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError> {

@@ -4,13 +4,14 @@ use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ipnet::IpNet;
 use serde::Deserialize;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::{
-    default_registry, Decision, Engine, EngineConfig, ModelClient, OpenAiClient, RunStatus,
-    ToolRegistry,
+    default_registry, ApprovalMode, Decision, Engine, EngineConfig, HostSandbox, ModelClient,
+    OpenAiClient, RunStatus, ToolRegistry,
 };
 
 use super::errors::*;
@@ -42,6 +43,26 @@ struct CabiConfig {
     model: String,
     #[serde(default)]
     image_support: bool,
+    #[serde(default)]
+    approval_mode: Option<String>,
+    #[serde(default)]
+    allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    read_paths: Option<Vec<String>>,
+    #[serde(default)]
+    write_paths: Option<Vec<String>>,
+    #[serde(default)]
+    cred_denylist: Option<Vec<String>>,
+    #[serde(default)]
+    shell_allow_network: Option<bool>,
+    #[serde(default)]
+    http_allow_ips: Option<Vec<String>>,
+    #[serde(default)]
+    escape_hatch_tools: Option<Vec<String>>,
+    #[serde(default)]
+    worker_path: Option<String>,
+    #[serde(default)]
+    host_sandbox: Option<String>,
 }
 
 fn default_base_url() -> String {
@@ -91,6 +112,50 @@ fn build_parts(
     if let Some(workspace_root) = &config.workspace_root {
         engine_config = engine_config.with_workspace_root(workspace_root);
     }
+    let mut profile = engine_config.profile.clone();
+    if let Some(mode) = &config.approval_mode {
+        profile.approval_mode = mode.parse::<ApprovalMode>().map_err(CabiError::invalid)?;
+    }
+    if let Some(value) = &config.allowed_tools {
+        profile.allowed_tools = checked_strings("allowed_tools", value)?;
+    }
+    if let Some(value) = &config.read_paths {
+        profile.read_paths = checked_paths("read_paths", value)?;
+    }
+    if let Some(value) = &config.write_paths {
+        profile.write_paths = checked_paths("write_paths", value)?;
+    }
+    if let Some(value) = &config.cred_denylist {
+        profile.cred_denylist = checked_paths("cred_denylist", value)?;
+    }
+    if let Some(value) = config.shell_allow_network {
+        profile.shell_allow_network = value;
+    }
+    if let Some(value) = &config.http_allow_ips {
+        profile.http_allow_ips = value
+            .iter()
+            .map(|value| {
+                value.parse::<IpNet>().map_err(|err| {
+                    CabiError::invalid(format!("invalid http_allow_ips entry `{value}`: {err}"))
+                })
+            })
+            .collect::<CabiResult<Vec<_>>>()?;
+    }
+    if let Some(value) = &config.escape_hatch_tools {
+        profile.escape_hatch_tools = checked_strings("escape_hatch_tools", value)?;
+    }
+    if let Some(value) = &config.host_sandbox {
+        profile.host_sandbox = value.parse::<HostSandbox>().map_err(CabiError::invalid)?;
+    }
+    engine_config.profile = profile;
+    if let Some(value) = &config.worker_path {
+        if value.trim().is_empty() {
+            return Err(CabiError::invalid(
+                "config.worker_path must not be empty when present",
+            ));
+        }
+        engine_config.worker_path = Some(PathBuf::from(value));
+    }
     if let Some(system_prompt) = &config.system_prompt {
         engine_config.system_prompt = system_prompt.clone();
     }
@@ -132,6 +197,36 @@ fn build_parts(
     let tools = default_registry(&engine_config.tool_config())
         .map_err(|err| CabiError::internal(format!("failed to build tool registry: {err}")))?;
     Ok((engine_config, model, tools))
+}
+
+fn checked_paths(field: &str, values: &[String]) -> CabiResult<Vec<PathBuf>> {
+    values
+        .iter()
+        .map(|value| {
+            if value.trim().is_empty() {
+                Err(CabiError::invalid(format!(
+                    "{field} entries must not be empty"
+                )))
+            } else {
+                Ok(PathBuf::from(value))
+            }
+        })
+        .collect()
+}
+
+fn checked_strings(field: &str, values: &[String]) -> CabiResult<Vec<String>> {
+    values
+        .iter()
+        .map(|value| {
+            if value.trim().is_empty() {
+                Err(CabiError::invalid(format!(
+                    "{field} entries must not be empty"
+                )))
+            } else {
+                Ok(value.clone())
+            }
+        })
+        .collect()
 }
 
 fn init_out_engine(out: *mut *mut MakoEngine) -> CabiResult<()> {

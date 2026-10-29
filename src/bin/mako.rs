@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use mako_core::model::ModelClient;
 use mako_core::{
-    default_registry, Decision, Engine, EngineConfig, EngineError, Event, EventStream,
-    OpenAiClient, RunHandle,
+    default_registry, ApprovalMode, Decision, Engine, EngineConfig, EngineError, Event,
+    EventStream, HostSandbox, OpenAiClient, RunHandle,
 };
 
 #[tokio::main]
@@ -35,6 +35,16 @@ struct Cli {
     load: Option<PathBuf>,
     export: Option<PathBuf>,
     crash_after_event: Option<u64>,
+    approval_mode: Option<ApprovalMode>,
+    host_sandbox: Option<HostSandbox>,
+    worker_path: Option<PathBuf>,
+    allowed_tools: Vec<String>,
+    read_paths: Vec<PathBuf>,
+    write_paths: Vec<PathBuf>,
+    cred_denylist: Vec<PathBuf>,
+    escape_hatch_tools: Vec<String>,
+    http_allow_ips: Vec<ipnet::IpNet>,
+    shell_allow_network: bool,
 }
 
 async fn run() -> Result<(), EngineError> {
@@ -42,6 +52,32 @@ async fn run() -> Result<(), EngineError> {
     let mut config =
         EngineConfig::new(cli.taskdir.clone()).with_workspace_root(cli.workspace.clone());
     config.max_turns = cli.max_turns;
+    if let Some(mode) = cli.approval_mode {
+        config.profile.approval_mode = mode;
+    }
+    if let Some(host_sandbox) = cli.host_sandbox {
+        config.profile.host_sandbox = host_sandbox;
+    }
+    if !cli.allowed_tools.is_empty() {
+        config.profile.allowed_tools = cli.allowed_tools;
+    }
+    if !cli.read_paths.is_empty() {
+        config.profile.read_paths = cli.read_paths;
+    }
+    if !cli.write_paths.is_empty() {
+        config.profile.write_paths = cli.write_paths;
+    }
+    if !cli.cred_denylist.is_empty() {
+        config.profile.cred_denylist = cli.cred_denylist;
+    }
+    if !cli.escape_hatch_tools.is_empty() {
+        config.profile.escape_hatch_tools = cli.escape_hatch_tools;
+    }
+    if !cli.http_allow_ips.is_empty() {
+        config.profile.http_allow_ips = cli.http_allow_ips;
+    }
+    config.profile.shell_allow_network = cli.shell_allow_network;
+    config.worker_path = cli.worker_path;
 
     let client = OpenAiClient::new(cli.base_url, cli.api_key, cli.model)
         .with_timeout(Duration::from_secs(120));
@@ -153,7 +189,7 @@ async fn prompt_yes_no() -> bool {
 
 fn parse_args() -> Result<Cli, EngineError> {
     let mut args = env::args().skip(1);
-    let mut taskdir = PathBuf::from(".mako-task");
+    let mut taskdir = default_taskdir();
     let mut workspace = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut goal = None;
     let mut base_url = env::var("MAKO_BASE_URL")
@@ -170,6 +206,16 @@ fn parse_args() -> Result<Cli, EngineError> {
     let mut load = None;
     let mut export = None;
     let mut crash_after_event = None;
+    let mut approval_mode = None;
+    let mut host_sandbox = None;
+    let mut worker_path = None;
+    let mut allowed_tools = Vec::new();
+    let mut read_paths = Vec::new();
+    let mut write_paths = Vec::new();
+    let mut cred_denylist = Vec::new();
+    let mut escape_hatch_tools = Vec::new();
+    let mut http_allow_ips = Vec::new();
+    let mut shell_allow_network = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -193,6 +239,45 @@ fn parse_args() -> Result<Cli, EngineError> {
                         .map_err(|_| EngineError::InvalidGoal)?,
                 );
             }
+            "--approval-mode" => {
+                approval_mode = Some(
+                    next_arg(&mut args, "--approval-mode")?
+                        .parse()
+                        .map_err(EngineError::Config)?,
+                );
+            }
+            "--host-sandbox" => {
+                host_sandbox = Some(
+                    next_arg(&mut args, "--host-sandbox")?
+                        .parse()
+                        .map_err(EngineError::Config)?,
+                );
+            }
+            "--worker-path" => {
+                worker_path = Some(PathBuf::from(next_arg(&mut args, "--worker-path")?));
+            }
+            "--allowed-tool" => {
+                allowed_tools.push(next_arg(&mut args, "--allowed-tool")?);
+            }
+            "--read-path" => {
+                read_paths.push(PathBuf::from(next_arg(&mut args, "--read-path")?));
+            }
+            "--write-path" => {
+                write_paths.push(PathBuf::from(next_arg(&mut args, "--write-path")?));
+            }
+            "--cred-deny" => {
+                cred_denylist.push(PathBuf::from(next_arg(&mut args, "--cred-deny")?));
+            }
+            "--escape-hatch" => {
+                escape_hatch_tools.push(next_arg(&mut args, "--escape-hatch")?);
+            }
+            "--http-allow-ip" => {
+                let value = next_arg(&mut args, "--http-allow-ip")?;
+                http_allow_ips.push(value.parse().map_err(|err| {
+                    EngineError::Config(format!("invalid http allow IP `{value}`: {err}"))
+                })?);
+            }
+            "--shell-network" => shell_allow_network = true,
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -235,6 +320,16 @@ fn parse_args() -> Result<Cli, EngineError> {
         load,
         export,
         crash_after_event,
+        approval_mode,
+        host_sandbox,
+        worker_path,
+        allowed_tools,
+        read_paths,
+        write_paths,
+        cred_denylist,
+        escape_hatch_tools,
+        http_allow_ips,
+        shell_allow_network,
     })
 }
 
@@ -248,11 +343,18 @@ where
     })
 }
 
+fn default_taskdir() -> PathBuf {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".mako").join("task"))
+        .unwrap_or_else(|| std::env::temp_dir().join("mako-task"))
+}
+
 fn print_help() {
     println!(
         "mako [OPTIONS] <GOAL>\n\
          \n\
-         --taskdir PATH          task directory (default .mako-task)\n\
+         --taskdir PATH          task directory (default ~/.mako/task)\n\
          --workspace PATH        workspace root (default cwd)\n\
          --base-url URL          OpenAI-compatible base URL (MAKO_BASE_URL)\n\
          --api-key KEY           API key (MAKO_API_KEY)\n\
@@ -261,6 +363,16 @@ fn print_help() {
          --resume                resume the unfinished run\n\
          --load FILE             load an exported TaskMemo envelope\n\
          --export FILE           write the final TaskMemo envelope\n\
-         --crash-after-event N   abort abruptly after event sequence N"
+         --crash-after-event N   abort abruptly after event sequence N\n\
+         --approval-mode MODE    read-only | on-request | full-access\n\
+         --host-sandbox MODE     none | delegated | full_responsibility\n\
+         --worker-path PATH      explicit mako-worker executable\n\
+         --allowed-tool NAME     restrict tools to this name (repeatable)\n\
+         --read-path PATH        allowed read path (repeatable)\n\
+         --write-path PATH       allowed write path (repeatable)\n\
+         --cred-deny PATH        denied credential path (repeatable)\n\
+         --escape-hatch NAME     tool that always asks and skips the OS sandbox (repeatable)\n\
+         --http-allow-ip CIDR    HTTP IP/CIDR allowlist entry (repeatable)\n\
+         --shell-network         allow shell network access"
     );
 }

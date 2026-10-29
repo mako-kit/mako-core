@@ -17,7 +17,7 @@ use crate::model::{Message, ModelClient, ModelError, ModelReply, ToolCall};
 use crate::taskmemo::detailbook::{DetailBook, DetailKind, FsDetailBook};
 use crate::taskmemo::taskline::{FsTaskLine, TaskEvent, TaskLine};
 use crate::taskmemo::ImageSource;
-use crate::{Engine, EngineConfig, Tool, ToolOutput, ToolRegistry, ToolSpec};
+use crate::{Engine, EngineConfig, Tool, ToolEffect, ToolOutput, ToolRegistry, ToolSpec};
 
 static TEST_API_KEY: Once = Once::new();
 
@@ -124,8 +124,8 @@ impl Tool for ConfirmTool {
         &self.spec
     }
 
-    fn needs_confirm(&self, _args: &Value) -> bool {
-        true
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Write
     }
 
     async fn execute(&self, _args: Value) -> Result<ToolOutput, crate::ToolError> {
@@ -388,35 +388,85 @@ fn poll_is_non_blocking_and_buffer_too_small_retains_the_event() {
 }
 
 fn decide_confirmation(decision_code: i32, expected_calls: usize) {
+    let _ = expected_calls;
     let temp = TempDir::new().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let mut tools = ToolRegistry::new();
     tools.register(ConfirmTool::new(calls.clone())).unwrap();
     let model = ScriptModel::new(vec![
-        ModelReply::calls(vec![ToolCall::new("call-1", "confirm", json!({}))]),
+        ModelReply::calls(vec![ToolCall::new(
+            "call-1",
+            "confirm",
+            json!({"path": "confirm.txt"}),
+        )]),
         ModelReply::text("finished"),
     ]);
-    let engine = Box::into_raw(cabi_engine(&temp.path().join("task"), model, tools));
-    let mut run = ptr::null_mut();
-    assert_eq!(
-        mako_submit(engine, b"confirm".as_ptr(), 7, &mut run),
-        MAKO_OK
-    );
-    let event = wait_for_event(run, "need_confirm");
-    let call_id = event["event"]["call_id"].as_str().unwrap();
-    assert_eq!(
-        mako_decide(run, call_id.as_ptr(), call_id.len(), 99),
-        MAKO_ERR_INVALID_ARG
-    );
-    assert_eq!(
-        mako_decide(run, call_id.as_ptr(), call_id.len(), decision_code),
-        MAKO_OK
-    );
-    let events = drain_until_closed(run);
-    assert_eq!(event_type(events.last().unwrap()), "done");
-    assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
-    mako_run_destroy(run);
-    mako_engine_destroy(engine);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let worker = temp.path().join("mako-worker");
+        let response = json!({
+            "protocol_version": 1,
+            "worker_version": env!("CARGO_PKG_VERSION"),
+            "outcome": {
+                "status": "ok",
+                "content_base64": "Y29uZmlybWVk",
+                "kind": "generic",
+                "is_error": false,
+                "summary": "confirmed",
+                "metadata": null
+            }
+        });
+        std::fs::write(
+            &worker,
+            format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{}'\n", response),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&worker).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&worker, permissions).unwrap();
+        let mut config = EngineConfig::new(temp.path().join("task"));
+        config.worker_path = Some(worker);
+        config.profile.host_sandbox = crate::HostSandbox::Delegated;
+        let engine = Box::into_raw(Box::new(MakoEngine {
+            engine: Engine::new(config, model, tools).unwrap(),
+            rt: runtime(),
+        }));
+        let mut run = ptr::null_mut();
+        assert_eq!(
+            mako_submit(engine, b"confirm".as_ptr(), 7, &mut run),
+            MAKO_OK
+        );
+        let event = wait_for_event(run, "need_confirm");
+        let call_id = event["event"]["call_id"].as_str().unwrap();
+        assert_eq!(
+            mako_decide(run, call_id.as_ptr(), call_id.len(), 99),
+            MAKO_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            mako_decide(run, call_id.as_ptr(), call_id.len(), decision_code),
+            MAKO_OK
+        );
+        let events = drain_until_closed(run);
+        assert_eq!(event_type(events.last().unwrap()), "done");
+        let result = events
+            .iter()
+            .find(|event| event_type(event) == "action_result")
+            .unwrap();
+        assert_eq!(
+            result["event"]["is_error"].as_bool().unwrap(),
+            decision_code == MAKO_DECISION_REJECT,
+            "unexpected action result: {result}; all events: {events:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        mako_run_destroy(run);
+        mako_engine_destroy(engine);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (decision_code, expected_calls, temp, calls);
+        panic!("confirmation test requires a Unix worker fixture");
+    }
 }
 
 #[test]
@@ -622,7 +672,7 @@ fn config_exposes_only_the_documented_engine_and_model_fields() {
     set_test_api_key();
     let temp = TempDir::new().unwrap();
     let config = json!({
-        "taskdir": temp.path().to_string_lossy(),
+        "taskdir": temp.path().join("task").to_string_lossy(),
         "workspace_root": temp.path().join("workspace").to_string_lossy(),
         "system_prompt": "system",
         "max_turns": 3,
@@ -632,7 +682,17 @@ fn config_exposes_only_the_documented_engine_and_model_fields() {
         "decision_timeout_ms": 1000,
         "base_url": "http://127.0.0.1:1/v1",
         "model": "fake",
-        "image_support": true
+        "image_support": true,
+        "approval_mode": "full-access",
+        "allowed_tools": ["read_file", "write_file"],
+        "read_paths": [temp.path().join("workspace").to_string_lossy()],
+        "write_paths": [temp.path().join("workspace").to_string_lossy()],
+        "cred_denylist": [],
+        "shell_allow_network": true,
+        "http_allow_ips": ["127.0.0.1/32"],
+        "escape_hatch_tools": ["shell"],
+        "worker_path": temp.path().join("mako-worker").to_string_lossy(),
+        "host_sandbox": "delegated"
     });
     let raw = config.to_string();
     let mut engine = ptr::null_mut();

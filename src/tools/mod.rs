@@ -17,9 +17,16 @@ use thiserror::Error;
 use crate::taskmemo::detailbook::DetailKind;
 
 pub mod common;
+pub mod permission;
+pub mod sandbox;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+
+pub use permission::{
+    check as check_permission, default_profile, validate_profile, ApprovalMode, HostSandbox,
+    Profile, ToolEffect,
+};
 
 /// The model-visible description of a tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +94,9 @@ pub enum ToolError {
     #[error("path is outside the workspace: {0:?}")]
     PathOutsideWorkspace(PathBuf),
 
+    #[error("permission denied for `{tool}`: {message}")]
+    PermissionDenied { tool: String, message: String },
+
     #[error("I/O error for `{path:?}`: {source}")]
     Io {
         path: PathBuf,
@@ -115,8 +125,8 @@ impl ToolError {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
 
-    /// Decides whether this particular invocation needs host confirmation.
-    fn needs_confirm(&self, args: &Value) -> bool;
+    /// Stable effect class used by permission, approval, and worker routing.
+    fn effect(&self) -> ToolEffect;
 
     async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError>;
 

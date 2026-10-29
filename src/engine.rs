@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -24,7 +25,10 @@ use crate::taskmemo::taskline::{
     FsTaskLine, Journaled, TaskEvent, TaskLine, TaskLineError, TaskLineWarning, TaskView,
 };
 use crate::taskmemo::{ImageError, LoadError, TaskInput};
-use crate::tools::{ToolConfig, ToolOutput, ToolRegistry, ToolSpec};
+use crate::tools::{
+    check_permission, default_profile, sandbox, validate_profile, ApprovalMode, Profile,
+    ToolConfig, ToolEffect, ToolOutput, ToolRegistry, ToolSpec,
+};
 
 /// Maximum amount of a tool result placed in the model view. The full result
 /// remains in the DetailBook (D3).
@@ -35,6 +39,8 @@ pub const MAX_INLINE_BYTES: usize = 256 * 1024;
 pub struct EngineConfig {
     pub taskdir: PathBuf,
     pub workspace_root: PathBuf,
+    pub profile: Profile,
+    pub worker_path: Option<PathBuf>,
     pub max_turns: u32,
     pub system_prompt: String,
     pub model_timeout: Duration,
@@ -48,9 +54,12 @@ pub struct EngineConfig {
 impl EngineConfig {
     pub fn new(taskdir: impl Into<PathBuf>) -> Self {
         let taskdir = taskdir.into();
+        let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
-            workspace_root: taskdir.join("workspace"),
+            profile: default_profile(&workspace_root),
+            workspace_root,
             taskdir,
+            worker_path: None,
             max_turns: 20,
             system_prompt: "You are a helpful agent operating on a task workspace. Use tools when they are needed, and stop with a final answer when the task is complete.".into(),
             model_timeout: Duration::from_secs(120),
@@ -62,6 +71,15 @@ impl EngineConfig {
 
     pub fn with_workspace_root(mut self, workspace_root: impl Into<PathBuf>) -> Self {
         self.workspace_root = workspace_root.into();
+        self.profile = default_profile(&self.workspace_root);
+        self
+    }
+
+    /// Replace the default profile after the workspace has been selected.
+    /// Call this after `with_workspace_root`, because that method rebuilds the
+    /// default profile for the new workspace.
+    pub fn with_profile(mut self, profile: Profile) -> Self {
+        self.profile = profile;
         self
     }
 
@@ -112,6 +130,9 @@ pub enum EngineError {
 
     #[error("goal must not be empty")]
     InvalidGoal,
+
+    #[error("invalid engine configuration: {0}")]
+    Config(String),
 
     #[error("image error: {0}")]
     Image(#[from] ImageError),
@@ -206,6 +227,8 @@ impl Engine {
         model: Arc<dyn ModelClient>,
         tools: ToolRegistry,
     ) -> Result<Self, EngineError> {
+        validate_profile(&config.profile, &config.taskdir, &config.workspace_root)
+            .map_err(EngineError::Config)?;
         prepare_workspace(&config.workspace_root)?;
         std::fs::create_dir_all(&config.taskdir).map_err(|source| EngineError::Io {
             path: config.taskdir.clone(),
@@ -224,9 +247,12 @@ impl Engine {
         tools: ToolRegistry,
         envelope: &Envelope,
     ) -> Result<Self, EngineError> {
+        validate_profile(&config.profile, &config.taskdir, &config.workspace_root)
+            .map_err(EngineError::Config)?;
         let loaded = load_taskmemo(config.taskdir.clone(), envelope)?;
-        // The default workspace lives under taskdir. Create it only after the
-        // envelope has been loaded, otherwise the "empty target" check sees it.
+        // Keep the target empty until the envelope has been loaded. A valid
+        // workspace is outside taskdir, but this ordering keeps the invariant
+        // local and cheap.
         prepare_workspace(&config.workspace_root)?;
         Ok(Self::from_parts(
             config,
@@ -500,6 +526,27 @@ impl ControlInbox {
         }
     }
 
+    async fn wait_cancelled(&mut self) {
+        while self.rx_open {
+            match self.rx.recv().await {
+                Some(ControlMessage::Cancel) => {
+                    self.cancelled = true;
+                    return;
+                }
+                Some(ControlMessage::Decision { call_id, decision }) => {
+                    self.decisions.insert(call_id, decision);
+                }
+                None => {
+                    self.rx_open = false;
+                    break;
+                }
+            }
+        }
+        // With no control channel left there can be no cancellation. Keep the
+        // select branch dormant so it cannot spin while the worker finishes.
+        std::future::pending::<()>().await;
+    }
+
     async fn chat(
         &mut self,
         model: &dyn ModelClient,
@@ -677,6 +724,7 @@ async fn run_loop(
     let mut turn_count = current_run_turns(&entries);
     let mut next_turn = max_turn_id(&entries).saturating_add(1);
     let mut open_turn = open_turn_id(&entries);
+    let mut approved_tools = HashSet::new();
 
     if let Some(mut batch) = latest_batch(&entries) {
         // A Reject that was journaled immediately before the crash is already
@@ -720,7 +768,16 @@ async fn run_loop(
             });
         }
         if !batch.pending.is_empty() {
-            match execute_batch(inner, &batch, &mut messages, inbox, emitter).await? {
+            match execute_batch(
+                inner,
+                &batch,
+                &mut messages,
+                inbox,
+                emitter,
+                &mut approved_tools,
+            )
+            .await?
+            {
                 BatchOutcome::Continue => {}
                 BatchOutcome::Cancelled => {
                     return Ok(LoopOutcome::Cancelled { reason: None });
@@ -810,7 +867,16 @@ async fn run_loop(
             calls_empty: false,
             pending: calls,
         };
-        match execute_batch(inner, &batch, &mut messages, inbox, emitter).await? {
+        match execute_batch(
+            inner,
+            &batch,
+            &mut messages,
+            inbox,
+            emitter,
+            &mut approved_tools,
+        )
+        .await?
+        {
             BatchOutcome::Continue => {}
             BatchOutcome::Cancelled => {
                 return Ok(LoopOutcome::Cancelled { reason: None });
@@ -828,6 +894,7 @@ async fn execute_batch(
     messages: &mut Vec<Message>,
     inbox: &mut ControlInbox,
     emitter: &mut EventEmitter,
+    approved_tools: &mut HashSet<String>,
 ) -> Result<BatchOutcome, EngineError> {
     for call in &batch.pending {
         if inbox.take_cancelled() {
@@ -840,105 +907,136 @@ async fn execute_batch(
             args: call.args.clone(),
         });
 
-        let tool = inner.tools.get(&call.name);
-        let mut approved = true;
-        if let Some(tool_ref) = &tool {
-            if tool_ref.needs_confirm(&call.args) {
+        let Some(tool_ref) = inner.tools.get(&call.name) else {
+            record_tool_output(
+                inner,
+                batch,
+                call,
+                ToolOutput::error(
+                    DetailKind::ToolError,
+                    format!("unknown tool `{}`", call.name),
+                ),
+                messages,
+                emitter,
+            )?;
+            continue;
+        };
+        let effect = tool_ref.effect();
+
+        if let Err(err) = check_permission(
+            &inner.config.profile,
+            call,
+            effect,
+            &inner.config.workspace_root,
+        ) {
+            record_tool_output(
+                inner,
+                batch,
+                call,
+                ToolOutput::error(DetailKind::ToolError, err.to_string()),
+                messages,
+                emitter,
+            )?;
+            continue;
+        }
+
+        let escape_hatch = inner
+            .config
+            .profile
+            .escape_hatch_tools
+            .iter()
+            .any(|name| name == &call.name);
+        let plan = approval_plan(
+            effect,
+            inner.config.profile.approval_mode,
+            escape_hatch,
+            &call.name,
+            approved_tools,
+        );
+
+        let mut escape_hatch_recorded = false;
+        match plan {
+            ApprovalPlan::Reject => {
+                record_rejection(inner, batch, call, messages, emitter)?;
+                continue;
+            }
+            ApprovalPlan::Ask => {
                 emitter.emit(Event::NeedConfirm {
                     call_id: call.call_id.clone(),
                     tool: call.name.clone(),
                     args: call.args.clone(),
                 });
-                match inbox
+                let decision = match inbox
                     .wait_decision(&call.call_id, inner.config.decision_timeout)
                     .await
                 {
-                    DecisionWait::Decision(Decision::Approve) => {
-                        inner.append(TaskEvent::ConfirmationDecision {
-                            turn_id: batch.turn_id,
-                            call_id: call.call_id.clone(),
-                            decision: Decision::Approve,
-                        })?;
-                    }
-                    DecisionWait::Decision(Decision::Reject) => {
-                        inner.append(TaskEvent::ConfirmationDecision {
-                            turn_id: batch.turn_id,
-                            call_id: call.call_id.clone(),
-                            decision: Decision::Reject,
-                        })?;
-                        approved = false;
-                    }
+                    DecisionWait::Decision(decision) => decision,
                     DecisionWait::Timeout => {
                         return Ok(BatchOutcome::Interrupted("confirmation timeout".into()));
                     }
-                    DecisionWait::Cancelled => {
-                        return Ok(BatchOutcome::Cancelled);
-                    }
+                    DecisionWait::Cancelled => return Ok(BatchOutcome::Cancelled),
                     DecisionWait::Interrupted(reason) => {
                         return Ok(BatchOutcome::Interrupted(reason));
                     }
+                };
+
+                inner.append(TaskEvent::ConfirmationDecision {
+                    turn_id: batch.turn_id,
+                    call_id: call.call_id.clone(),
+                    decision,
+                })?;
+                if escape_hatch {
+                    inner.append(TaskEvent::EscapeHatchUsed {
+                        turn_id: batch.turn_id,
+                        call_id: call.call_id.clone(),
+                        tool: call.name.clone(),
+                        reason: "tool explicitly configured as a sandbox escape hatch".into(),
+                        decision,
+                    })?;
+                    escape_hatch_recorded = true;
+                }
+                if decision == Decision::Reject {
+                    record_rejection(inner, batch, call, messages, emitter)?;
+                    continue;
+                }
+                if !escape_hatch && call.name != "shell" {
+                    approved_tools.insert(call.name.clone());
                 }
             }
+            ApprovalPlan::Run => {}
         }
 
-        if !approved {
-            let detail = inner.put_detail(DetailKind::Rejected, b"user rejected")?;
-            inner.append(TaskEvent::ToolResulted {
+        let unsupported_full_responsibility = inner.config.profile.host_sandbox
+            == crate::tools::HostSandbox::FullResponsibility
+            && !sandbox::platform_supported();
+        if unsupported_full_responsibility && !escape_hatch_recorded {
+            inner.append(TaskEvent::EscapeHatchUsed {
                 turn_id: batch.turn_id,
                 call_id: call.call_id.clone(),
-                detail: detail.clone(),
-                is_error: true,
+                tool: call.name.clone(),
+                reason: "host_sandbox=full_responsibility on a platform without an OS sandbox"
+                    .into(),
+                decision: Decision::Approve,
             })?;
-            messages.push(Message::tool(call.call_id.clone(), "用户拒绝执行"));
-            emitter.emit(Event::ActionResult {
-                call_id: call.call_id.clone(),
-                detail_ref: detail,
-                summary: "rejected".into(),
-                is_error: true,
-            });
-            continue;
         }
 
-        let output = match tool {
-            Some(tool_ref) => {
-                let result = tokio::time::timeout(
-                    inner.config.tool_timeout,
-                    tool_ref.execute(call.args.clone()),
-                )
-                .await;
-                match result {
-                    Ok(Ok(output)) => output,
-                    Ok(Err(err)) => ToolOutput::error(DetailKind::ToolError, err.to_string()),
-                    Err(_) => {
-                        tool_ref.cancel();
-                        ToolOutput::error(
-                            DetailKind::ToolError,
-                            format!("tool `{}` timed out", call.name),
-                        )
-                    }
-                }
-            }
-            None => ToolOutput::error(
-                DetailKind::ToolError,
-                format!("unknown tool `{}`", call.name),
-            ),
-        };
+        let skip_os_sandbox = escape_hatch || unsupported_full_responsibility;
 
-        let detail = inner.put_detail(output.kind, &output.content)?;
-        inner.append(TaskEvent::ToolResulted {
-            turn_id: batch.turn_id,
-            call_id: call.call_id.clone(),
-            detail: detail.clone(),
-            is_error: output.is_error,
-        })?;
-        let injected = render_detail(&output.content, &detail);
-        messages.push(Message::tool(call.call_id.clone(), injected));
-        emitter.emit(Event::ActionResult {
-            call_id: call.call_id.clone(),
-            detail_ref: detail,
-            summary: output.summary,
-            is_error: output.is_error,
-        });
+        let output = if effect == ToolEffect::ReadOnly {
+            execute_read_only_tool(inner, &call.name, call.args.clone()).await
+        } else {
+            tokio::select! {
+                output = execute_confined_tool(
+                    inner,
+                    &call.name,
+                    call.args.clone(),
+                    effect,
+                    skip_os_sandbox,
+                ) => output,
+                _ = inbox.wait_cancelled() => return Ok(BatchOutcome::Cancelled),
+            }
+        };
+        record_tool_output(inner, batch, call, output, messages, emitter)?;
 
         // A cancellation may have arrived while the tool was executing. The
         // result above is journaled first, so a restart sees the completed
@@ -949,6 +1047,129 @@ async fn execute_batch(
     }
 
     Ok(BatchOutcome::Continue)
+}
+
+enum ApprovalPlan {
+    Run,
+    Ask,
+    Reject,
+}
+
+fn approval_plan(
+    effect: ToolEffect,
+    mode: ApprovalMode,
+    escape_hatch: bool,
+    tool_name: &str,
+    approved_tools: &HashSet<String>,
+) -> ApprovalPlan {
+    if effect == ToolEffect::ReadOnly {
+        return ApprovalPlan::Run;
+    }
+    match mode {
+        ApprovalMode::ReadOnly => ApprovalPlan::Reject,
+        ApprovalMode::OnRequest => {
+            if escape_hatch {
+                ApprovalPlan::Ask
+            } else if tool_name != "shell" && approved_tools.contains(tool_name) {
+                ApprovalPlan::Run
+            } else {
+                ApprovalPlan::Ask
+            }
+        }
+        ApprovalMode::FullAccess if escape_hatch => ApprovalPlan::Ask,
+        ApprovalMode::FullAccess => ApprovalPlan::Run,
+    }
+}
+
+fn record_rejection(
+    inner: &EngineInner,
+    batch: &Batch,
+    call: &crate::model::ToolCall,
+    messages: &mut Vec<Message>,
+    emitter: &mut EventEmitter,
+) -> Result<(), EngineError> {
+    record_tool_output(
+        inner,
+        batch,
+        call,
+        ToolOutput::error(DetailKind::Rejected, "user rejected"),
+        messages,
+        emitter,
+    )
+}
+
+fn record_tool_output(
+    inner: &EngineInner,
+    batch: &Batch,
+    call: &crate::model::ToolCall,
+    output: ToolOutput,
+    messages: &mut Vec<Message>,
+    emitter: &mut EventEmitter,
+) -> Result<(), EngineError> {
+    let detail = inner.put_detail(output.kind, &output.content)?;
+    inner.append(TaskEvent::ToolResulted {
+        turn_id: batch.turn_id,
+        call_id: call.call_id.clone(),
+        detail: detail.clone(),
+        is_error: output.is_error,
+    })?;
+    messages.push(Message::tool(
+        call.call_id.clone(),
+        render_detail(&output.content, &detail),
+    ));
+    emitter.emit(Event::ActionResult {
+        call_id: call.call_id.clone(),
+        detail_ref: detail,
+        summary: output.summary,
+        is_error: output.is_error,
+    });
+    Ok(())
+}
+
+async fn execute_read_only_tool(inner: &EngineInner, name: &str, args: Value) -> ToolOutput {
+    let Some(tool) = inner.tools.get(name) else {
+        return ToolOutput::error(DetailKind::ToolError, format!("unknown tool `{name}`"));
+    };
+    match tokio::time::timeout(inner.config.tool_timeout, tool.execute(args)).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) => ToolOutput::error(DetailKind::ToolError, err.to_string()),
+        Err(_) => {
+            tool.cancel();
+            ToolOutput::error(DetailKind::ToolError, format!("tool `{name}` timed out"))
+        }
+    }
+}
+
+async fn execute_confined_tool(
+    inner: &EngineInner,
+    name: &str,
+    args: Value,
+    effect: ToolEffect,
+    skip_os_sandbox: bool,
+) -> ToolOutput {
+    let Some(kind) = sandbox::worker_kind(effect) else {
+        return ToolOutput::error(
+            DetailKind::ToolError,
+            format!("tool `{name}` has no confined worker route"),
+        );
+    };
+    let policy = sandbox::policy_from_profile(&inner.config.profile);
+    let action = sandbox::ConfinedAction {
+        tool: name.to_owned(),
+        args,
+        workspace_root: inner.config.workspace_root.clone(),
+        max_output_bytes: inner.config.max_output_bytes,
+        timeout: inner.config.tool_timeout,
+        worker_path: inner.config.worker_path.clone(),
+        skip_os_sandbox,
+    };
+    match sandbox::platform_sandbox()
+        .run_confined(kind, &policy, action)
+        .await
+    {
+        Ok(output) => output,
+        Err(err) => ToolOutput::error(DetailKind::ToolError, err.to_string()),
+    }
 }
 
 fn hydrate(
@@ -1024,6 +1245,7 @@ fn hydrate(
             }
             TaskEvent::TurnStarted { .. }
             | TaskEvent::ConfirmationDecision { .. }
+            | TaskEvent::EscapeHatchUsed { .. }
             | TaskEvent::RunFinished { .. } => index += 1,
         }
     }
@@ -1035,7 +1257,9 @@ fn batch_end(entries: &[Journaled], start: usize) -> usize {
     while end < entries.len()
         && matches!(
             entries[end].event,
-            TaskEvent::ToolResulted { .. } | TaskEvent::ConfirmationDecision { .. }
+            TaskEvent::ToolResulted { .. }
+                | TaskEvent::ConfirmationDecision { .. }
+                | TaskEvent::EscapeHatchUsed { .. }
         )
     {
         end += 1;
@@ -1132,7 +1356,7 @@ fn latest_batch(entries: &[Journaled]) -> Option<Batch> {
                 }
             }
             TaskEvent::FinalAnswer { .. } | TaskEvent::RunFinished { .. } => batch = None,
-            TaskEvent::ConfirmationDecision { .. } => {}
+            TaskEvent::ConfirmationDecision { .. } | TaskEvent::EscapeHatchUsed { .. } => {}
         }
     }
     batch
@@ -1158,14 +1382,19 @@ fn latest_run_id(entries: &[Journaled]) -> Option<String> {
 }
 
 fn last_rejected_call(entries: &[Journaled]) -> Option<&str> {
-    match entries.last().map(|entry| &entry.event) {
-        Some(TaskEvent::ConfirmationDecision {
-            call_id,
-            decision: Decision::Reject,
-            ..
-        }) => Some(call_id.as_str()),
-        _ => None,
+    for entry in entries.iter().rev() {
+        match &entry.event {
+            TaskEvent::ConfirmationDecision {
+                call_id,
+                decision: Decision::Reject,
+                ..
+            } => return Some(call_id.as_str()),
+            TaskEvent::ConfirmationDecision { .. } => return None,
+            TaskEvent::EscapeHatchUsed { .. } => continue,
+            _ => return None,
+        }
     }
+    None
 }
 
 fn current_run_turns(entries: &[Journaled]) -> u32 {
@@ -1441,6 +1670,102 @@ mod tests {
     fn test_engine(taskdir: &Path) -> Engine {
         let config = EngineConfig::new(taskdir);
         Engine::new(config, Arc::new(TextModel), ToolRegistry::new()).unwrap()
+    }
+
+    #[test]
+    fn default_workspace_is_cwd_not_nested_under_taskdir() {
+        let dir = tempdir().unwrap();
+        let config = EngineConfig::new(dir.path());
+        assert_eq!(config.workspace_root, std::env::current_dir().unwrap());
+        assert!(!config.workspace_root.starts_with(dir.path()));
+    }
+
+    #[test]
+    fn approval_matrix_uses_effect_and_mode() {
+        let empty = HashSet::new();
+        let mut approved = HashSet::new();
+        approved.insert("write_file".to_owned());
+
+        assert!(matches!(
+            approval_plan(
+                ToolEffect::ReadOnly,
+                ApprovalMode::ReadOnly,
+                false,
+                "read_file",
+                &empty
+            ),
+            ApprovalPlan::Run
+        ));
+        assert!(matches!(
+            approval_plan(
+                ToolEffect::Write,
+                ApprovalMode::ReadOnly,
+                true,
+                "write_file",
+                &empty
+            ),
+            ApprovalPlan::Reject
+        ));
+        assert!(matches!(
+            approval_plan(
+                ToolEffect::Write,
+                ApprovalMode::ReadOnly,
+                false,
+                "write_file",
+                &empty
+            ),
+            ApprovalPlan::Reject
+        ));
+        assert!(matches!(
+            approval_plan(
+                ToolEffect::Write,
+                ApprovalMode::OnRequest,
+                false,
+                "write_file",
+                &empty
+            ),
+            ApprovalPlan::Ask
+        ));
+        assert!(matches!(
+            approval_plan(
+                ToolEffect::Write,
+                ApprovalMode::OnRequest,
+                false,
+                "write_file",
+                &approved
+            ),
+            ApprovalPlan::Run
+        ));
+        assert!(matches!(
+            approval_plan(
+                ToolEffect::Shell,
+                ApprovalMode::OnRequest,
+                false,
+                "shell",
+                &approved
+            ),
+            ApprovalPlan::Ask
+        ));
+        assert!(matches!(
+            approval_plan(
+                ToolEffect::Write,
+                ApprovalMode::FullAccess,
+                true,
+                "write_file",
+                &approved
+            ),
+            ApprovalPlan::Ask
+        ));
+        assert!(matches!(
+            approval_plan(
+                ToolEffect::Network,
+                ApprovalMode::FullAccess,
+                false,
+                "http_request",
+                &empty
+            ),
+            ApprovalPlan::Run
+        ));
     }
 
     #[tokio::test]

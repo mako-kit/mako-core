@@ -69,6 +69,7 @@ impl CabiError {
         let message = err.to_string();
         match err {
             EngineError::InvalidGoal
+            | EngineError::Config(_)
             | EngineError::Envelope(_)
             | EngineError::Image(_)
             | EngineError::Load(_) => Self::invalid(message),

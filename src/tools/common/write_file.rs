@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::Write;
 
 use crate::taskmemo::detailbook::DetailKind;
-use crate::tools::{Tool, ToolConfig, ToolError, ToolOutput, ToolSpec};
+use crate::tools::{Tool, ToolConfig, ToolEffect, ToolError, ToolOutput, ToolSpec};
 
 use super::{required_string, resolve_for_write};
 
@@ -42,8 +42,8 @@ impl Tool for WriteFileTool {
         &self.spec
     }
 
-    fn needs_confirm(&self, _args: &Value) -> bool {
-        true
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Write
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError> {
