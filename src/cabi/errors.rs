@@ -133,6 +133,19 @@ pub(crate) fn read_utf8(ptr: *const u8, len: usize) -> CabiResult<String> {
         .map_err(|_| CabiError::invalid("input is not valid UTF-8"))
 }
 
+pub(crate) fn read_bytes(ptr: *const u8, len: usize) -> CabiResult<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr.is_null() {
+        return Err(CabiError::invalid(
+            "null input pointer with non-zero length",
+        ));
+    }
+    // SAFETY: the caller promises that `ptr` points to `len` readable bytes.
+    Ok(unsafe { slice::from_raw_parts(ptr, len) }.to_vec())
+}
+
 pub(crate) fn write_bytes(
     data: &[u8],
     out_buf: *mut u8,

@@ -9,13 +9,16 @@ use serde::Deserialize;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc::error::TryRecvError;
 
+use crate::taskmemo::TaskInput;
 use crate::{
-    default_registry, ApprovalMode, Decision, Engine, EngineConfig, HostSandbox, ModelClient,
-    OpenAiClient, RunStatus, ToolRegistry,
+    assemble_with, default_registry, ApprovalMode, AssembledCapabilities, CapabilitySpec, Decision,
+    Engine, EngineConfig, HostSandbox, McpConnector, McpServerSpec, ModelClient, OpenAiClient,
+    RunStatus, StdioConnector, ToolEffect, ToolRegistry,
 };
 
 use super::errors::*;
 use super::handles::{MakoEngine, MakoRun};
+use super::images::decode_images;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_MODEL: &str = "gpt-4o-mini";
@@ -27,6 +30,10 @@ struct CabiConfig {
     workspace_root: Option<String>,
     #[serde(default)]
     system_prompt: Option<String>,
+    #[serde(default)]
+    system_prompt_append: Option<Vec<String>>,
+    #[serde(default)]
+    disable_system_prompt: Option<bool>,
     #[serde(default)]
     max_turns: Option<u32>,
     #[serde(default)]
@@ -63,6 +70,27 @@ struct CabiConfig {
     worker_path: Option<String>,
     #[serde(default)]
     host_sandbox: Option<String>,
+    #[serde(default)]
+    mcp_servers: Vec<CabiMcpServer>,
+    #[serde(default)]
+    skill_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CabiMcpServer {
+    name: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    /// Environment variable names only. Values are read from the host
+    /// environment, so secrets never appear in config JSON.
+    #[serde(default)]
+    env: Vec<String>,
+    #[serde(default)]
+    effect: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 fn default_base_url() -> String {
@@ -94,7 +122,79 @@ fn parse_config(raw: &str) -> CabiResult<CabiConfig> {
             "config.workspace_root must not be empty when present",
         ));
     }
+    if config
+        .skill_dir
+        .as_ref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(CabiError::invalid(
+            "config.skill_dir must not be empty when present",
+        ));
+    }
     Ok(config)
+}
+
+fn capability_spec(config: &CabiConfig) -> CabiResult<CapabilitySpec> {
+    let mut spec = CapabilitySpec {
+        skill_dir: config.skill_dir.as_ref().map(PathBuf::from),
+        ..CapabilitySpec::default()
+    };
+    for server in &config.mcp_servers {
+        if server.name.trim().is_empty() {
+            return Err(CabiError::invalid(
+                "config.mcp_servers[].name must not be empty",
+            ));
+        }
+        if server.command.trim().is_empty() {
+            return Err(CabiError::invalid(format!(
+                "config.mcp_servers[{}].command must not be empty",
+                server.name
+            )));
+        }
+        let effect = match &server.effect {
+            Some(value) => Some(value.parse::<ToolEffect>().map_err(|err| {
+                CabiError::invalid(format!("config.mcp_servers[{}].effect: {err}", server.name))
+            })?),
+            None => None,
+        };
+        let timeout = match server.timeout_ms {
+            Some(0) => {
+                return Err(CabiError::invalid(format!(
+                    "config.mcp_servers[{}].timeout_ms must be > 0",
+                    server.name
+                )))
+            }
+            Some(ms) => Some(Duration::from_millis(ms)),
+            None => None,
+        };
+        let mut env = Vec::with_capacity(server.env.len());
+        for name in &server.env {
+            if name.trim().is_empty() || name.contains('=') {
+                return Err(CabiError::invalid(format!(
+                    "config.mcp_servers[{}].env entries must be variable names, not values",
+                    server.name
+                )));
+            }
+            let value = env::var(name).map_err(|_| {
+                CabiError::invalid(format!(
+                    "config.mcp_servers[{}].env: missing environment variable `{name}`",
+                    server.name
+                ))
+            })?;
+            env.push((name.clone(), value));
+        }
+        spec.mcp_servers.push((
+            server.name.clone(),
+            McpServerSpec {
+                command: server.command.clone(),
+                args: server.args.clone(),
+                env,
+                effect,
+                timeout,
+            },
+        ));
+    }
+    Ok(spec)
 }
 
 fn build_runtime() -> CabiResult<Arc<Runtime>> {
@@ -107,7 +207,12 @@ fn build_runtime() -> CabiResult<Arc<Runtime>> {
 
 fn build_parts(
     config: &CabiConfig,
-) -> CabiResult<(EngineConfig, Arc<dyn ModelClient>, ToolRegistry)> {
+) -> CabiResult<(
+    EngineConfig,
+    Arc<dyn ModelClient>,
+    ToolRegistry,
+    CapabilitySpec,
+)> {
     let mut engine_config = EngineConfig::new(PathBuf::from(&config.taskdir));
     if let Some(workspace_root) = &config.workspace_root {
         engine_config = engine_config.with_workspace_root(workspace_root);
@@ -159,6 +264,12 @@ fn build_parts(
     if let Some(system_prompt) = &config.system_prompt {
         engine_config.system_prompt = system_prompt.clone();
     }
+    if let Some(sections) = &config.system_prompt_append {
+        engine_config.system_prompt_append = sections.clone();
+    }
+    if let Some(disable) = config.disable_system_prompt {
+        engine_config.disable_system_prompt = disable;
+    }
     if let Some(max_turns) = config.max_turns {
         engine_config.max_turns = max_turns;
     }
@@ -196,7 +307,8 @@ fn build_parts(
     let model: Arc<dyn ModelClient> = Arc::new(client);
     let tools = default_registry(&engine_config.tool_config())
         .map_err(|err| CabiError::internal(format!("failed to build tool registry: {err}")))?;
-    Ok((engine_config, model, tools))
+    let capabilities = capability_spec(config)?;
+    Ok((engine_config, model, tools, capabilities))
 }
 
 fn checked_paths(field: &str, values: &[String]) -> CabiResult<Vec<PathBuf>> {
@@ -247,12 +359,88 @@ fn init_out_run(out: *mut *mut MakoRun) -> CabiResult<()> {
     Ok(())
 }
 
-fn create_engine(config_json: &str, out_engine: *mut *mut MakoEngine) -> CabiResult<()> {
+pub(crate) struct EngineParts {
+    pub(crate) engine_config: EngineConfig,
+    pub(crate) model: Arc<dyn ModelClient>,
+    pub(crate) registry: ToolRegistry,
+    pub(crate) connections: Vec<Arc<crate::capability::McpConnection>>,
+    pub(crate) image_support: bool,
+}
+
+pub(crate) fn build_engine_parts(
+    config_json: &str,
+    rt: &Runtime,
+    connector: &dyn McpConnector,
+) -> CabiResult<EngineParts> {
     let config = parse_config(config_json)?;
+    let (mut engine_config, model, tools, capabilities) = build_parts(&config)?;
+    let base_prompt = engine_config.system_prompt.clone();
+    let assembled: AssembledCapabilities = rt
+        .block_on(assemble_with(
+            tools,
+            Some(base_prompt),
+            capabilities,
+            connector,
+        ))
+        .map_err(|err| CabiError::invalid(format!("capability assembly failed: {err}")))?;
+    let (registry, system_prompt, connections) = assembled.into_parts();
+    if let Some(prompt) = system_prompt {
+        engine_config.system_prompt = prompt;
+    }
+    Ok(EngineParts {
+        engine_config,
+        model,
+        registry,
+        connections,
+        image_support: config.image_support,
+    })
+}
+
+fn create_engine_with(
+    config_json: &str,
+    out_engine: *mut *mut MakoEngine,
+    connector: &dyn McpConnector,
+) -> CabiResult<()> {
     let rt = build_runtime()?;
-    let (engine_config, model, tools) = build_parts(&config)?;
-    let engine = Engine::new(engine_config, model, tools).map_err(CabiError::from_engine)?;
-    let handle = Box::new(MakoEngine { engine, rt });
+    let parts = build_engine_parts(config_json, &rt, connector)?;
+    let engine = Engine::new(parts.engine_config, parts.model, parts.registry)
+        .map_err(CabiError::from_engine)?;
+    let handle = Box::new(MakoEngine {
+        engine,
+        rt,
+        image_support: parts.image_support,
+        _connections: parts.connections,
+    });
+    // SAFETY: `out_engine` was checked and initialized above.
+    unsafe { *out_engine = Box::into_raw(handle) };
+    Ok(())
+}
+
+fn create_engine(config_json: &str, out_engine: *mut *mut MakoEngine) -> CabiResult<()> {
+    create_engine_with(config_json, out_engine, &StdioConnector)
+}
+
+fn load_engine_with(
+    config_json: &str,
+    envelope_json: &str,
+    out_engine: *mut *mut MakoEngine,
+    connector: &dyn McpConnector,
+) -> CabiResult<()> {
+    let rt = build_runtime()?;
+    let parts = build_engine_parts(config_json, &rt, connector)?;
+    let engine = Engine::load_json(
+        parts.engine_config,
+        parts.model,
+        parts.registry,
+        envelope_json,
+    )
+    .map_err(CabiError::from_engine)?;
+    let handle = Box::new(MakoEngine {
+        engine,
+        rt,
+        image_support: parts.image_support,
+        _connections: parts.connections,
+    });
     // SAFETY: `out_engine` was checked and initialized above.
     unsafe { *out_engine = Box::into_raw(handle) };
     Ok(())
@@ -263,15 +451,7 @@ fn load_engine(
     envelope_json: &str,
     out_engine: *mut *mut MakoEngine,
 ) -> CabiResult<()> {
-    let config = parse_config(config_json)?;
-    let rt = build_runtime()?;
-    let (engine_config, model, tools) = build_parts(&config)?;
-    let engine = Engine::load_json(engine_config, model, tools, envelope_json)
-        .map_err(CabiError::from_engine)?;
-    let handle = Box::new(MakoEngine { engine, rt });
-    // SAFETY: `out_engine` was checked and initialized above.
-    unsafe { *out_engine = Box::into_raw(handle) };
-    Ok(())
+    load_engine_with(config_json, envelope_json, out_engine, &StdioConnector)
 }
 
 fn store_run(
@@ -313,6 +493,38 @@ fn continue_run(engine: *mut MakoEngine, goal: &str, out_run: *mut *mut MakoRun)
     let rt = engine.rt.clone();
     let (handle, events) = rt
         .block_on(engine.engine.continue_task(goal.to_owned()))
+        .map_err(CabiError::from_engine)?;
+    store_run(rt, handle, events, out_run)
+}
+
+fn input_run(
+    engine: *mut MakoEngine,
+    goal: String,
+    images_bytes: &[u8],
+    continue_task: bool,
+    out_run: *mut *mut MakoRun,
+) -> CabiResult<()> {
+    if engine.is_null() {
+        return Err(CabiError::new(MAKO_ERR_NULL_HANDLE, "engine is null"));
+    }
+    // SAFETY: the caller promises the engine pointer is valid and thread-affine.
+    let engine = unsafe { &*engine };
+    let images = decode_images(images_bytes)?;
+    if !images.is_empty() && !engine.image_support {
+        return Err(CabiError::invalid(
+            "image input requires config.image_support=true",
+        ));
+    }
+    let input = TaskInput { goal, images };
+    let rt = engine.rt.clone();
+    let (handle, events) = rt
+        .block_on(async {
+            if continue_task {
+                engine.engine.continue_task_input(input).await
+            } else {
+                engine.engine.submit_input(input).await
+            }
+        })
         .map_err(CabiError::from_engine)?;
     store_run(rt, handle, events, out_run)
 }
@@ -454,6 +666,129 @@ fn cancel_run(run: *mut MakoRun) -> CabiResult<()> {
     let rt = run.rt.clone();
     rt.block_on(run.handle.cancel())
         .map_err(CabiError::from_engine)
+}
+
+/// Sentinel written to `out_queued_id` when a steer was injected into the
+/// running run (not downgraded to a queue item). Mirrors `MAKO_EXPORT_ALL`'s
+/// "no specific id" convention.
+const MAKO_STEER_INJECTED: u64 = u64::MAX;
+
+fn steer_run(run: *mut MakoRun, text: &str, out_queued_id: *mut u64) -> CabiResult<()> {
+    if run.is_null() {
+        return Err(CabiError::new(MAKO_ERR_NULL_HANDLE, "run is null"));
+    }
+    if out_queued_id.is_null() {
+        return Err(CabiError::invalid("out_queued_id must not be null"));
+    }
+    // SAFETY: the caller promises the run pointer is valid and thread-affine.
+    let run = unsafe { &*run };
+    let rt = run.rt.clone();
+    let outcome = rt
+        .block_on(run.handle.steer(text))
+        .map_err(CabiError::from_engine)?;
+    let id = match outcome {
+        crate::SteerOutcome::Injected => MAKO_STEER_INJECTED,
+        crate::SteerOutcome::Queued(id) => id,
+    };
+    // SAFETY: `out_queued_id` was checked non-null above and is caller-writable.
+    unsafe { *out_queued_id = id };
+    Ok(())
+}
+
+fn enqueue_input(engine: *mut MakoEngine, goal: &str, out_id: *mut u64) -> CabiResult<()> {
+    if engine.is_null() {
+        return Err(CabiError::new(MAKO_ERR_NULL_HANDLE, "engine is null"));
+    }
+    if out_id.is_null() {
+        return Err(CabiError::invalid("out_id must not be null"));
+    }
+    // SAFETY: the caller promises the engine pointer is valid and thread-affine.
+    let engine = unsafe { &*engine };
+    let id = engine
+        .engine
+        .enqueue(goal.to_owned())
+        .map_err(CabiError::from_engine)?;
+    // SAFETY: `out_id` was checked non-null above and is caller-writable.
+    unsafe { *out_id = id };
+    Ok(())
+}
+
+/// Returns MAKO_OK and writes 1 to `out_removed` if the item was pending, or 0
+/// if it was already executed / unknown. Cancellation of a missing item is not
+/// an error — it is a no-op the host can observe via `out_removed`.
+fn cancel_queued(engine: *mut MakoEngine, id: u64, out_removed: *mut i32) -> CabiResult<()> {
+    if engine.is_null() {
+        return Err(CabiError::new(MAKO_ERR_NULL_HANDLE, "engine is null"));
+    }
+    if out_removed.is_null() {
+        return Err(CabiError::invalid("out_removed must not be null"));
+    }
+    // SAFETY: the caller promises the engine pointer is valid and thread-affine.
+    let engine = unsafe { &*engine };
+    let removed = engine.engine.cancel_queued(id);
+    // SAFETY: `out_removed` was checked non-null above and is caller-writable.
+    unsafe { *out_removed = i32::from(removed) };
+    Ok(())
+}
+
+/// Serializes the pending input-queue snapshot as JSON (`[{"id":N,"goal":".."}]`)
+/// into the host buffer. The snapshot is core's single source of truth, so
+/// every host observes the same queue.
+fn queue_snapshot(
+    engine: *mut MakoEngine,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> CabiResult<()> {
+    if engine.is_null() {
+        return Err(CabiError::new(MAKO_ERR_NULL_HANDLE, "engine is null"));
+    }
+    if out_len.is_null() {
+        return Err(CabiError::invalid("out_len must not be null"));
+    }
+    if out_cap > 0 && out_buf.is_null() {
+        return Err(CabiError::invalid(
+            "out_buf must not be null when out_cap > 0",
+        ));
+    }
+    // SAFETY: the caller promises the engine pointer is valid and thread-affine.
+    let engine = unsafe { &*engine };
+    let items: Vec<_> = engine
+        .engine
+        .queued()
+        .into_iter()
+        .map(|item| serde_json::json!({ "id": item.id, "goal": item.goal }))
+        .collect();
+    let json = serde_json::to_vec(&items)
+        .map_err(|err| CabiError::internal(format!("failed to serialize queue: {err}")))?;
+    let code = write_bytes(&json, out_buf, out_cap, out_len, MAKO_ERR_BUFFER_TOO_SMALL);
+    if code == MAKO_OK {
+        Ok(())
+    } else if code == MAKO_ERR_BUFFER_TOO_SMALL {
+        Err(CabiError::new(code, "output buffer too small"))
+    } else {
+        Err(CabiError::invalid("invalid output buffer"))
+    }
+}
+
+/// Non-blocking retrieval of the next run the engine auto-started by draining
+/// the input queue. Writes a null `out_run` and returns MAKO_POLL_EMPTY when no
+/// auto-started run is currently waiting.
+fn next_run(engine: *mut MakoEngine, out_run: *mut *mut MakoRun) -> CabiResult<i32> {
+    if engine.is_null() {
+        return Err(CabiError::new(MAKO_ERR_NULL_HANDLE, "engine is null"));
+    }
+    init_out_run(out_run)?;
+    // SAFETY: the caller promises the engine pointer is valid and thread-affine.
+    let engine = unsafe { &*engine };
+    let rt = engine.rt.clone();
+    match engine.engine.try_next_run() {
+        Some((handle, events)) => {
+            store_run(rt, handle, events, out_run)?;
+            Ok(MAKO_POLL_OK)
+        }
+        None => Ok(MAKO_POLL_EMPTY),
+    }
 }
 
 fn export_engine(
@@ -619,6 +954,44 @@ pub extern "C" fn mako_continue_task(
 }
 
 #[no_mangle]
+pub extern "C" fn mako_submit_input(
+    engine: *mut MakoEngine,
+    goal_ptr: *const u8,
+    goal_len: usize,
+    images_ptr: *const u8,
+    images_len: usize,
+    out_run: *mut *mut MakoRun,
+) -> i32 {
+    ffi_guard(|| {
+        result_to_code(init_out_run(out_run).and_then(|()| {
+            read_utf8(goal_ptr, goal_len).and_then(|goal| {
+                read_bytes(images_ptr, images_len)
+                    .and_then(|images| input_run(engine, goal, &images, false, out_run))
+            })
+        }))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mako_continue_task_input(
+    engine: *mut MakoEngine,
+    goal_ptr: *const u8,
+    goal_len: usize,
+    images_ptr: *const u8,
+    images_len: usize,
+    out_run: *mut *mut MakoRun,
+) -> i32 {
+    ffi_guard(|| {
+        result_to_code(init_out_run(out_run).and_then(|()| {
+            read_utf8(goal_ptr, goal_len).and_then(|goal| {
+                read_bytes(images_ptr, images_len)
+                    .and_then(|images| input_run(engine, goal, &images, true, out_run))
+            })
+        }))
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn mako_resume(engine: *mut MakoEngine, out_run: *mut *mut MakoRun) -> i32 {
     ffi_guard(|| result_to_code(init_out_run(out_run).and_then(|()| resume_run(engine, out_run))))
 }
@@ -656,6 +1029,77 @@ pub extern "C" fn mako_decide(
 #[no_mangle]
 pub extern "C" fn mako_cancel(run: *mut MakoRun) -> i32 {
     ffi_guard(|| result_to_code(cancel_run(run)))
+}
+
+/// Inject a steering message into the running run (v6). On success
+/// `out_queued_id` receives `UINT64_MAX` when the message was injected into the
+/// live run, or the queue item id when the run had already finished and the
+/// message was downgraded to a queued input (terminal race). Attaches to the
+/// run handle.
+#[no_mangle]
+pub extern "C" fn mako_steer(
+    run: *mut MakoRun,
+    text_ptr: *const u8,
+    text_len: usize,
+    out_queued_id: *mut u64,
+) -> i32 {
+    ffi_guard(|| {
+        result_to_code(
+            read_utf8(text_ptr, text_len).and_then(|text| steer_run(run, &text, out_queued_id)),
+        )
+    })
+}
+
+/// Enqueue a host input while a run may be in flight (v6). `out_id` receives the
+/// queue item id, usable with `mako_cancel_queued`. Attaches to the engine
+/// handle (the queue is per-task, not per-run).
+#[no_mangle]
+pub extern "C" fn mako_enqueue(
+    engine: *mut MakoEngine,
+    goal_ptr: *const u8,
+    goal_len: usize,
+    out_id: *mut u64,
+) -> i32 {
+    ffi_guard(|| {
+        result_to_code(
+            read_utf8(goal_ptr, goal_len).and_then(|goal| enqueue_input(engine, &goal, out_id)),
+        )
+    })
+}
+
+/// Remove a not-yet-executed queued input by id (v6). `out_removed` receives 1
+/// if the item was pending, 0 if already executed/unknown. Attaches to the
+/// engine handle.
+#[no_mangle]
+pub extern "C" fn mako_cancel_queued(
+    engine: *mut MakoEngine,
+    id: u64,
+    out_removed: *mut i32,
+) -> i32 {
+    ffi_guard(|| result_to_code(cancel_queued(engine, id, out_removed)))
+}
+
+/// Serialize the pending input-queue snapshot as JSON into the host buffer
+/// (v6). Returns MAKO_ERR_BUFFER_TOO_SMALL with the needed size in `out_len`
+/// when the buffer is too small. Attaches to the engine handle.
+#[no_mangle]
+pub extern "C" fn mako_queue_snapshot(
+    engine: *mut MakoEngine,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    ffi_guard(|| result_to_code(queue_snapshot(engine, out_buf, out_cap, out_len)))
+}
+
+/// Retrieve the next run the engine auto-started by draining the input queue
+/// after a previous run finished (v6). Returns MAKO_POLL_OK with a non-null
+/// `out_run`, or MAKO_POLL_EMPTY with a null `out_run` when none is waiting.
+/// The host owns the returned run and must destroy it with `mako_run_destroy`.
+/// Attaches to the engine handle.
+#[no_mangle]
+pub extern "C" fn mako_next_run(engine: *mut MakoEngine, out_run: *mut *mut MakoRun) -> i32 {
+    ffi_guard(|| result_with_code(next_run(engine, out_run)))
 }
 
 #[no_mangle]

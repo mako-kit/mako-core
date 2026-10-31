@@ -9,6 +9,12 @@ use crate::{Engine, EventStream, RunHandle};
 pub struct MakoEngine {
     pub(crate) engine: Engine,
     pub(crate) rt: Arc<Runtime>,
+    /// Mirrors `config.image_support`; v8 image entry points reject images
+    /// before they reach the journal when this is false.
+    pub(crate) image_support: bool,
+    /// Live MCP resources. Held for the engine's lifetime even when a Skill
+    /// whitelist hides some of their tools from the registry.
+    pub(crate) _connections: Vec<Arc<crate::capability::McpConnection>>,
 }
 
 /// Opaque host handle for one run and its event queue.

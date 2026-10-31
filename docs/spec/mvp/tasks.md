@@ -3,86 +3,86 @@
 > 对应 `requirements.md` / `design.md`。按依赖顺序排列，可增量编译验证。每条标注覆盖的需求。
 > 原则：先把 TaskMemo 三件（journal / detailbook / envelope）立住，再接 tool、model，最后合成推进循环。
 
-- [ ] 1. 工程脚手架
+- [x] 1. 工程脚手架
   - 初始化 Cargo 项目，加依赖：tokio、serde、serde_json、reqwest、sha2、async-trait、thiserror
   - 建模块骨架：engine / taskmemo / tool / model / event（空实现 + 类型占位）
   - _需求：全部的前置_
 
-- [ ] 2. DetailBook（内容寻址 blob 库）
-  - [ ] 2.1 定义 `DetailRef` / `DetailKind` / `DetailBook` trait
-  - [ ] 2.2 实现 `FsDetailBook`：put 算 sha256、已存在则复用、落盘 `<taskdir>/details/<hash>`
-  - [ ] 2.3 实现 get（按 key 读）与 verify（重算哈希比对）
-  - [ ] 2.4 单测：相同内容只存一份；篡改后 verify 失败
+- [x] 2. DetailBook（内容寻址 blob 库）
+  - [x] 2.1 定义 `DetailRef` / `DetailKind` / `DetailBook` trait
+  - [x] 2.2 实现 `FsDetailBook`：put 算 sha256、已存在则复用、落盘 `<taskdir>/details/<hash>`
+  - [x] 2.3 实现 get（按 key 读）与 verify（重算哈希比对）
+  - [x] 2.4 单测：相同内容只存一份；篡改后 verify 失败
   - _需求：3.1–3.6_
 
-- [ ] 3. TaskLine（append-only journal）— 依赖裁决 D4/D5
-  - [ ] 3.1 定义 `TaskEvent`（RunStarted/TurnStarted/AssistantAction/ConfirmationDecision/ToolResulted/FinalAnswer/RunFinished）、`Journaled{seq,event}`、`RunStatus`、`TaskLine` trait、`TaskView`（含 status/last_seq/pending_calls/turns/actions/done）
-  - [ ] 3.2 实现 `FsTaskLine`：append 写一行 JSONL + fsync，分配单调 seq；replay 返回 Result
-  - [ ] 3.3 replay → TaskView 折叠；pending_calls = AssistantAction 中无 ToolResulted 的调用
-  - [ ] 3.4 半截/损坏处理：末行不完整→截断告警；非末行损坏→报错
-  - [ ] 3.5 单测：append 顺序与 seq 单调；多 tool call 崩在第 2 个后 pending 正确；原文不入 journal
+- [x] 3. TaskLine（append-only journal）— 依赖裁决 D4/D5
+  - [x] 3.1 定义 `TaskEvent`（RunStarted/TurnStarted/AssistantAction/ConfirmationDecision/ToolResulted/FinalAnswer/RunFinished）、`Journaled{seq,event}`、`RunStatus`、`TaskLine` trait、`TaskView`（含 status/last_seq/pending_calls/turns/actions/done）
+  - [x] 3.2 实现 `FsTaskLine`：append 写一行 JSONL + fsync，分配单调 seq；replay 返回 Result
+  - [x] 3.3 replay → TaskView 折叠；pending_calls = AssistantAction 中无 ToolResulted 的调用
+  - [x] 3.4 半截/损坏处理：末行不完整→截断告警；非末行损坏→报错
+  - [x] 3.5 单测：append 顺序与 seq 单调；多 tool call 崩在第 2 个后 pending 正确；原文不入 journal
   - _需求：2.1–2.5_
 
-- [ ] 4. TaskMemo envelope + 导出/加载 — 依赖裁决 D6
-  - [ ] 4.1 定义 `Envelope` / `TaskMemoPayload`（snapshot_upto_seq + taskline + manifest + blobs）/ `BlobEntry`(base64) / `SCHEMA_VERSION`
-  - [ ] 4.2 export(upto_seq)：打包到稳定 seq；manifest 覆盖 journal 引用的全部 key；blob base64
-  - [ ] 4.3 load：校验 schema_version、manifest/journal 引用一致、blob hash 一致、无重复/缺失 key、taskdir 必须为空
-  - [ ] 4.4 单测：导出再加载等价；非法 schema_version / 损坏结构 / 非空 taskdir 明确报错
+- [x] 4. TaskMemo envelope + 导出/加载 — 依赖裁决 D6
+  - [x] 4.1 定义 `Envelope` / `TaskMemoPayload`（snapshot_upto_seq + taskline + manifest + blobs）/ `BlobEntry`(base64) / `SCHEMA_VERSION`
+  - [x] 4.2 export(upto_seq)：打包到稳定 seq；manifest 覆盖 journal 引用的全部 key；blob base64
+  - [x] 4.3 load：校验 schema_version、manifest/journal 引用一致、blob hash 一致、无重复/缺失 key、taskdir 必须为空
+  - [x] 4.4 单测：导出再加载等价；非法 schema_version / 损坏结构 / 非空 taskdir 明确报错
   - _需求：4.1–4.6_
 
-- [ ] 5. Tool 契约与注册表
-  - [ ] 5.1 定义 `ToolSpec`（idempotent 预留）、`ToolOutput`、`Tool` trait（needs_confirm(args) 动态 + 空 cancel）、`ToolError`
-  - [ ] 5.2 实现 `ToolRegistry`：注册、查找、导出 specs 给模型
+- [x] 5. Tool 契约与注册表
+  - [x] 5.1 定义 `ToolSpec`（idempotent 预留）、`ToolOutput`、`Tool` trait（needs_confirm(args) 动态 + 空 cancel）、`ToolError`（注：v4 已按架构裁决删除 `needs_confirm`，改为 `effect()` + 权限/审批）
+  - [x] 5.2 实现 `ToolRegistry`：注册、查找、导出 specs 给模型
   - _需求：5.1–5.4_
 
-- [ ] 6. 四个内置工具（P1 拆分读写）
-  - [ ] 6.1 read_file（不确认，原文交 engine 存 DetailBook）
-  - [ ] 6.2 write_file（确认）
-  - [ ] 6.3 http_request（确认，保留 status/headers 到 metadata）
-  - [ ] 6.4 shell（确认，保留 exit code、stderr 分离）
-  - [ ] 6.5 执行边界：workspace_root、timeout、最大输出、UTF-8/二进制策略
-  - [ ] 6.6 统一错误：工具失败返回 Err，由 engine 转 ToolResulted(is_error) 而非崩溃
+- [x] 6. 四个内置工具（P1 拆分读写）
+  - [x] 6.1 read_file（不确认，原文交 engine 存 DetailBook）
+  - [x] 6.2 write_file（确认）
+  - [x] 6.3 http_request（确认，保留 status/headers 到 metadata）
+  - [x] 6.4 shell（确认，保留 exit code、stderr 分离）
+  - [x] 6.5 执行边界：workspace_root、timeout、最大输出、UTF-8/二进制策略
+  - [x] 6.6 统一错误：工具失败返回 Err，由 engine 转 ToolResulted(is_error) 而非崩溃
   - _需求：6.1–6.5、5.5_
 
-- [ ] 7. 模型接入（OpenAI 兼容，非流式 D1）
-  - [ ] 7.1 定义 `ModelClient` trait、`Message` / `ModelReply{text,tool_calls}` / `ToolCall`
-  - [ ] 7.2 实现 `OpenAiClient`：base_url + key + model 注入资源；ToolSpec 转 function 定义
-  - [ ] 7.3 解析响应：text + tool_calls 同返；无 tool_calls 且有 text → 终止
+- [x] 7. 模型接入（OpenAI 兼容，非流式 D1）
+  - [x] 7.1 定义 `ModelClient` trait、`Message` / `ModelReply{text,tool_calls}` / `ToolCall`
+  - [x] 7.2 实现 `OpenAiClient`：base_url + key + model 注入资源；ToolSpec 转 function 定义
+  - [x] 7.3 解析响应：text + tool_calls 同返；无 tool_calls 且有 text → 终止
   - _需求：7.1–7.4_
 
-- [ ] 8. 控制面与事件流（D2）
-  - [ ] 8.1 定义 `Event` / `EventEnvelope{run_id,seq}` / `Decision` / `RunStatus`
-  - [ ] 8.2 `RunHandle`：decide / cancel / status / export；await_decision 的等待与超时（超时→Interrupted）
+- [x] 8. 控制面与事件流（D2）
+  - [x] 8.1 定义 `Event` / `EventEnvelope{run_id,seq}` / `Decision` / `RunStatus`
+  - [x] 8.2 `RunHandle`：decide / cancel / status / export；await_decision 的等待与超时（超时→Interrupted）
   - _需求：1.5、1.6、6.4_
 
-- [ ] 9. 推进循环（engine）合成 — 依赖 D3/D4/D5
-  - [ ] 9.1 run：RunStarted → hydrate → 循环；AssistantAction 执行 tool 前先落盘
-  - [ ] 9.2 无 tool_calls → FinalAnswer + RunFinished(Done) + Done
-  - [ ] 9.3 工具：needs_confirm→NeedConfirm→await decide→ConfirmationDecision；执行→全文注入视图(≤256KiB，超则截断+DetailRef)→原文入 DetailBook→ToolResulted
-  - [ ] 9.4 预算/取消：append RunFinished(BudgetExceeded/Cancelled)
-  - [ ] 9.5 恢复：按 design §3.1 恢复表从 journal 续跑；pending 非幂等动作不自动重放
+- [x] 9. 推进循环（engine）合成 — 依赖 D3/D4/D5
+  - [x] 9.1 run：RunStarted → hydrate → 循环；AssistantAction 执行 tool 前先落盘
+  - [x] 9.2 无 tool_calls → FinalAnswer + RunFinished(Done) + Done
+  - [x] 9.3 工具：needs_confirm→NeedConfirm→await decide→ConfirmationDecision；执行→全文注入视图(≤256KiB，超则截断+DetailRef)→原文入 DetailBook→ToolResulted（注：v4 已按裁决改为 effect+审批）
+  - [x] 9.4 预算/取消：append RunFinished(BudgetExceeded/Cancelled)
+  - [x] 9.5 恢复：按 design §3.1 恢复表从 journal 续跑；pending 非幂等动作不自动重放
   - _需求：1.1–1.8、4.4_
 
-- [ ] 10. 对外 API（lib.rs）
-  - [ ] 10.1 `Engine::new(model, tools, taskdir, max_turns)`；`submit(goal) -> (RunHandle, EventStream)`；load
+- [x] 10. 对外 API（lib.rs）
+  - [x] 10.1 `Engine::new(model, tools, taskdir, max_turns)`；`submit(goal) -> (RunHandle, EventStream)`；load
   - _需求：1.6、4.2、4.3_
 
-- [ ] 11. 最小 CLI 宿主（验证载体）
-  - [ ] 11.1 读 base_url/key/model，注册四工具，消费事件流打印（用 ActionResult.summary）
-  - [ ] 11.2 对 NeedConfirm 做 y/n 确认，经 RunHandle.decide 回传
-  - [ ] 11.3 测试开关：`--crash-after-event <seq>` 供 kill-9 集成测试
+- [x] 11. 最小 CLI 宿主（验证载体）
+  - [x] 11.1 读 base_url/key/model，注册四工具，消费事件流打印（用 ActionResult.summary）
+  - [x] 11.2 对 NeedConfirm 做 y/n 确认，经 RunHandle.decide 回传
+  - [x] 11.3 测试开关：`--crash-after-event <seq>` 供 kill-9 集成测试
   - _需求：验收清单的运行载体_
 
-- [ ] 12. 验收测试（对应 requirements 验收清单）
-  - [ ] 12.0 测试替身与 fault hook：FakeModel / FakeTool / after_append 等 hook（feature gated）
-  - [ ] 12.1 冒烟：读文件并总结（全文注入，模型拿到内容而非 hash）
-  - [ ] 12.2 真实任务：改文件（读→写→确认→终止）
-  - [ ] 12.3 TaskLine 回放：当前真相可由 journal 得出
-  - [ ] 12.4 DetailBook 去重 + 完整性校验 + 路径穿越拒绝
-  - [ ] 12.5 kill-9 恢复：AssistantAction 后强杀，重启续跑不丢 pending、不重放非幂等动作
-  - [ ] 12.6 同机跨模型 handoff：模型 A export(upto_seq) → 空 taskdir load → 模型 B 续跑
-  - [ ] 12.7 坏输入：非法 schema / 损坏 journal / 坏 blob 明确报错
-  - [ ] 12.8 确认拒绝、取消、预算、半截 journal 各一条（见 requirements 验收清单）
+- [x] 12. 验收测试（对应 requirements 验收清单；除 12.0 的 feature-gated hook 与 12.2 真实模型 dogfood 外完成）
+  - [ ] 12.0 测试替身与 fault hook：FakeModel / FakeTool / after_append 等 hook（feature gated）——FakeModel/FakeTool 与 CLI `--crash-after-event` 已覆盖主要场景；`after_append` 等 feature-gated hook 未单独实现
+  - [x] 12.1 冒烟：读文件并总结（全文注入，模型拿到内容而非 hash）
+  - [ ] 12.2 真实任务：改文件（读→写→确认→终止）——无真实模型 dogfood 证据，未勾
+  - [x] 12.3 TaskLine 回放：当前真相可由 journal 得出
+  - [x] 12.4 DetailBook 去重 + 完整性校验 + 路径穿越拒绝
+  - [x] 12.5 kill-9 恢复：AssistantAction 后强杀，重启续跑不丢 pending、不重放非幂等动作
+  - [x] 12.6 同机跨模型 handoff：模型 A export(upto_seq) → 空 taskdir load → 模型 B 续跑
+  - [x] 12.7 坏输入：非法 schema / 损坏 journal / 坏 blob 明确报错
+  - [x] 12.8 确认拒绝、取消、预算、半截 journal 各一条（见 requirements 验收清单）
   - _需求：1–7 的集成验证_
 
 ---

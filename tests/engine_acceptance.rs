@@ -5,12 +5,15 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use mako_core::capability::mcp::{McpConnection, McpTransport};
+use mako_core::capability::McpError;
 use mako_core::model::{Message, ModelClient, ModelError, ModelReply, ToolCall};
 use mako_core::taskmemo::detailbook::{DetailBook, FsDetailBook};
 use mako_core::taskmemo::taskline::{FsTaskLine, TaskEvent, TaskLine};
 use mako_core::{
-    ContentBlock, Decision, Engine, EngineConfig, Event, ImageError, ImageSource, RunStatus,
-    TaskInput, Tool, ToolEffect, ToolOutput, ToolRegistry, ToolSpec,
+    assemble_with, CapabilitySpec, ContentBlock, Decision, Engine, EngineConfig, Event, ImageError,
+    ImageSource, McpConnector, McpServerSpec, RunStatus, TaskInput, Tool, ToolEffect,
+    ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -96,6 +99,10 @@ impl Tool for CountingTool {
         ToolEffect::ReadOnly
     }
 
+    fn execution(&self) -> ToolExecution {
+        ToolExecution::InProcess
+    }
+
     async fn execute(&self, _args: Value) -> Result<ToolOutput, mako_core::ToolError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(ToolOutput::success(
@@ -157,6 +164,10 @@ impl Tool for EchoTool {
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::ReadOnly
+    }
+
+    fn execution(&self) -> ToolExecution {
+        ToolExecution::InProcess
     }
 
     async fn execute(&self, _args: Value) -> Result<ToolOutput, mako_core::ToolError> {
@@ -310,6 +321,132 @@ async fn exported_taskmemo_can_be_loaded_into_a_fresh_engine() {
     let view = target_engine.task_view().unwrap();
     assert_eq!(view.status, RunStatus::Done);
     assert_eq!(view.done.as_deref(), Some("hello"));
+}
+
+struct FakeMcpTransport;
+
+#[async_trait]
+impl McpTransport for FakeMcpTransport {
+    async fn request(&self, method: &str, _params: Value) -> Result<Value, McpError> {
+        match method {
+            "initialize" => Ok(json!({})),
+            "tools/list" => Ok(json!({
+                "tools": [{
+                    "name": "echo",
+                    "description": "echo back the input",
+                    "inputSchema": {"type": "object"}
+                }]
+            })),
+            "tools/call" => Ok(json!({
+                "content": [{"type": "text", "text": "mcp-result"}]
+            })),
+            other => Err(McpError::Protocol(format!("unexpected method `{other}`"))),
+        }
+    }
+}
+
+struct FakeConnector;
+
+#[async_trait]
+impl McpConnector for FakeConnector {
+    async fn connect(
+        &self,
+        server: &str,
+        _spec: &McpServerSpec,
+    ) -> Result<Arc<McpConnection>, McpError> {
+        Ok(Arc::new(
+            McpConnection::connect(server, Arc::new(FakeMcpTransport)).await?,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn mcp_tool_runs_in_process_with_approval_and_leaves_a_clean_journal() {
+    let dir = tempdir().unwrap();
+    let taskdir = dir.path().join("task");
+    let workspace = dir.path().join("workspace");
+    let skill_dir = dir.path().join("skill");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("skill.json"),
+        json!({
+            "name": "mcp-only",
+            "instructions": "Use the demo echo tool.",
+            "allowed_tools": ["mcp__demo__echo"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut config = EngineConfig::new(&taskdir).with_workspace_root(&workspace);
+    // If the MCP adapter were routed through the confined worker this path
+    // would fail the run; in-process execution must not need it.
+    config.worker_path = Some(dir.path().join("missing-mako-worker"));
+    let base = mako_core::default_registry(&config.tool_config()).unwrap();
+    let assembled = assemble_with(
+        base,
+        Some(config.system_prompt.clone()),
+        CapabilitySpec {
+            mcp_servers: vec![("demo".into(), McpServerSpec::new("fake-server"))],
+            skill_dir: Some(skill_dir),
+        },
+        &FakeConnector,
+    )
+    .await
+    .unwrap();
+
+    assert!(assembled.registry.contains("mcp__demo__echo"));
+    assert!(!assembled.registry.contains("read_file"));
+    assert_eq!(assembled.connections().len(), 1);
+    let prompt = assembled.system_prompt.as_deref().unwrap();
+    assert!(prompt.contains("Use the demo echo tool."));
+
+    let (registry, system_prompt, connections) = assembled.into_parts();
+    config.system_prompt = system_prompt.unwrap();
+
+    let model = Arc::new(ScriptModel::new(vec![
+        ModelReply::calls(vec![ToolCall::new(
+            "m1",
+            "mcp__demo__echo",
+            json!({"text": "hi"}),
+        )]),
+        ModelReply::text("finished"),
+    ]));
+    let engine = Engine::new(config, model, registry).unwrap();
+    let (handle, mut events) = engine.submit("use mcp".into()).await.unwrap();
+
+    let mut saw_confirm = false;
+    while let Some(envelope) = events.recv().await {
+        match envelope.event {
+            Event::NeedConfirm { call_id, .. } => {
+                saw_confirm = true;
+                handle.decide(&call_id, Decision::Approve).await.unwrap();
+            }
+            Event::Done { .. } => break,
+            _ => {}
+        }
+    }
+
+    assert!(saw_confirm, "MCP tools must pass the approval layer");
+    let view = engine.task_view().unwrap();
+    let action = view
+        .actions
+        .iter()
+        .find(|action| action.call_id == "m1")
+        .unwrap();
+    assert!(!action.is_error);
+
+    let journal = std::fs::read_to_string(taskdir.join("taskline.jsonl")).unwrap();
+    assert!(journal.contains("mcp__demo__echo"));
+    for leaked in ["transport", "endpoint", "connection"] {
+        assert!(
+            !journal.contains(leaked),
+            "journal leaked `{leaked}`: {journal}"
+        );
+    }
+
+    drop(connections);
 }
 
 #[tokio::test]

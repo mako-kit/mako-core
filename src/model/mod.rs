@@ -139,6 +139,14 @@ pub enum ModelError {
     ImageInNonUserMessage(String),
 }
 
+/// Receives streamed assistant text as it arrives. The engine passes a sink
+/// into `chat_stream`; the client pushes each text slice via `on_text`. Only
+/// assistant text is streamed — tool call argument fragments are accumulated
+/// internally by the client and never surface as deltas.
+pub trait DeltaSink: Send {
+    fn on_text(&mut self, delta: &str);
+}
+
 #[async_trait::async_trait]
 pub trait ModelClient: Send + Sync {
     async fn chat(
@@ -146,6 +154,38 @@ pub trait ModelClient: Send + Sync {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<ModelReply, ModelError>;
+
+    /// Streaming variant: push text deltas to `sink` as they arrive and return
+    /// the fully accumulated reply (text + tool_calls) once the stream ends.
+    ///
+    /// The default implementation falls back to the non-streaming `chat` and
+    /// emits the whole text as a single delta, so existing clients and test
+    /// doubles keep working without change. A client that breaks mid-stream
+    /// (so tool-call arguments are an incomplete JSON fragment) MUST return an
+    /// error rather than a reply with partial arguments; the engine then
+    /// retries non-streaming. See v6 design §1.
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        sink: &mut dyn DeltaSink,
+    ) -> Result<ModelReply, ModelError> {
+        let reply = self.chat(messages, tools).await?;
+        if let Some(text) = &reply.text {
+            if !text.is_empty() {
+                sink.on_text(text);
+            }
+        }
+        Ok(reply)
+    }
+
+    /// Whether this client supports true incremental streaming. When false the
+    /// engine does not take the streaming path (the default `chat_stream` would
+    /// only emit one lump delta, which adds a spurious StreamReset on no
+    /// benefit). OpenAiClient returns true.
+    fn supports_streaming(&self) -> bool {
+        false
+    }
 
     /// Whether this client can carry image blocks. The engine always resolves
     /// Blob references before calling `chat`; clients decide whether to accept

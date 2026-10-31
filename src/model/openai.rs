@@ -100,6 +100,40 @@ impl OpenAiClient {
         }
         Ok(Value::Object(object))
     }
+
+    /// Build the request body shared by the streaming and non-streaming paths.
+    fn build_body(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        stream: bool,
+    ) -> Result<Value, ModelError> {
+        let messages = messages
+            .iter()
+            .map(|message| self.message_json(message))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut body = Map::new();
+        body.insert("model".into(), Value::String(self.model.clone()));
+        body.insert("messages".into(), Value::Array(messages));
+        body.insert("stream".into(), Value::Bool(stream));
+        if !tools.is_empty() {
+            body.insert(
+                "tools".into(),
+                Value::Array(tools.iter().map(tool_json).collect()),
+            );
+            body.insert("tool_choice".into(), Value::String("auto".into()));
+        }
+        Ok(Value::Object(body))
+    }
+
+    fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.api_key.is_empty() {
+            request
+        } else {
+            request.bearer_auth(&self.api_key)
+        }
+    }
 }
 
 fn content_json(blocks: &[ContentBlock]) -> Result<Value, ModelError> {
@@ -129,6 +163,38 @@ fn content_json(blocks: &[ContentBlock]) -> Result<Value, ModelError> {
     Ok(Value::Array(parts))
 }
 
+/// Convert OpenAI's `function.arguments` (which may be absent, null, an empty
+/// string, a JSON string, or already-parsed JSON) into the internal args
+/// object. An empty/absent value becomes `{}`; a non-empty string must parse
+/// as JSON or it is a protocol error.
+fn coerce_arguments(arguments: Option<Value>, call_label: &str) -> Result<Value, ModelError> {
+    match arguments {
+        None | Some(Value::Null) => Ok(Value::Object(Map::new())),
+        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(Value::Object(Map::new())),
+        Some(Value::String(raw)) => serde_json::from_str(&raw).map_err(|err| {
+            ModelError::Protocol(format!(
+                "tool call {call_label} has invalid JSON arguments: {err}"
+            ))
+        }),
+        Some(value) => Ok(value),
+    }
+}
+
+/// Convert accumulated streaming tool-call arguments (always a string built by
+/// concatenating fragments) into the internal args object. A stream that broke
+/// mid-fragment leaves invalid JSON here, which surfaces as a protocol error so
+/// the engine retries non-streaming rather than executing on partial args.
+fn parse_streamed_arguments(raw: &str, call_label: &str) -> Result<Value, ModelError> {
+    if raw.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    serde_json::from_str(raw).map_err(|err| {
+        ModelError::Protocol(format!(
+            "tool call {call_label} has incomplete or invalid streamed JSON arguments: {err}"
+        ))
+    })
+}
+
 #[async_trait::async_trait]
 impl ModelClient for OpenAiClient {
     async fn chat(
@@ -136,31 +202,11 @@ impl ModelClient for OpenAiClient {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<ModelReply, ModelError> {
-        let messages = messages
-            .iter()
-            .map(|message| self.message_json(message))
-            .collect::<Result<Vec<_>, _>>()?;
+        let body = self.build_body(messages, tools, false)?;
 
-        let mut body = Map::new();
-        body.insert("model".into(), Value::String(self.model.clone()));
-        body.insert("messages".into(), Value::Array(messages));
-        body.insert("stream".into(), Value::Bool(false));
-        if !tools.is_empty() {
-            body.insert(
-                "tools".into(),
-                Value::Array(tools.iter().map(tool_json).collect()),
-            );
-            body.insert("tool_choice".into(), Value::String("auto".into()));
-        }
-
-        let mut request = self
-            .client
-            .post(self.endpoint())
-            .timeout(self.timeout)
-            .json(&Value::Object(body));
-        if !self.api_key.is_empty() {
-            request = request.bearer_auth(&self.api_key);
-        }
+        let request = self
+            .authorized(self.client.post(self.endpoint()).timeout(self.timeout))
+            .json(&body);
 
         let response = request.send().await.map_err(|err| {
             if err.is_timeout() {
@@ -191,17 +237,7 @@ impl ModelClient for OpenAiClient {
         let response_tool_calls = choice.message.tool_calls.unwrap_or_default();
         let mut tool_calls = Vec::with_capacity(response_tool_calls.len());
         for (index, call) in response_tool_calls.into_iter().enumerate() {
-            let args = match call.function.arguments {
-                None | Some(Value::Null) => Value::Object(Map::new()),
-                Some(Value::String(raw)) if raw.trim().is_empty() => Value::Object(Map::new()),
-                Some(Value::String(raw)) => serde_json::from_str(&raw).map_err(|err| {
-                    ModelError::Protocol(format!(
-                        "tool call {} has invalid JSON arguments: {err}",
-                        call.id
-                    ))
-                })?,
-                Some(value) => value,
-            };
+            let args = coerce_arguments(call.function.arguments, &call.id)?;
             let call_id = if call.id.is_empty() {
                 format!("call_{index}")
             } else {
@@ -220,8 +256,192 @@ impl ModelClient for OpenAiClient {
         })
     }
 
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        sink: &mut dyn crate::model::DeltaSink,
+    ) -> Result<ModelReply, ModelError> {
+        use futures_util::StreamExt as _;
+
+        let body = self.build_body(messages, tools, true)?;
+        let request = self
+            .authorized(self.client.post(self.endpoint()).timeout(self.timeout))
+            .json(&body);
+
+        let response = request.send().await.map_err(|err| {
+            if err.is_timeout() {
+                ModelError::Timeout
+            } else {
+                ModelError::Request(err.to_string())
+            }
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ModelError::Http {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let mut acc = StreamAccumulator::default();
+        let mut buffer = String::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|err| ModelError::Request(err.to_string()))?;
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            // SSE frames are separated by a blank line. Process every complete
+            // frame currently in the buffer, leaving any partial tail for the
+            // next chunk. Both LF and CRLF framing are accepted.
+            while let Some(frame) = take_sse_frame(&mut buffer) {
+                if process_sse_frame(&frame, &mut acc, sink)? {
+                    // `[DONE]` sentinel seen; no more data frames follow.
+                    return acc.into_reply();
+                }
+            }
+        }
+        // Stream ended without an explicit [DONE]; flush any trailing frame.
+        if !buffer.trim().is_empty() {
+            let frame = std::mem::take(&mut buffer);
+            let _ = process_sse_frame(&frame, &mut acc, sink)?;
+        }
+        acc.into_reply()
+    }
+
+    fn supports_streaming(&self) -> bool {
+        true
+    }
+
     fn supports_images(&self) -> bool {
         self.image_support
+    }
+}
+
+/// Remove and return the first complete SSE frame from `buffer`.
+///
+/// SSE permits LF, CRLF, and CR line endings. A blank line terminates a frame,
+/// so the separators are `\n\n`, `\r\n\r\n`, and `\r\r`. The earliest one wins;
+/// a separator split across network chunks stays buffered until it completes.
+fn take_sse_frame(buffer: &mut String) -> Option<String> {
+    let separators = [("\r\n\r\n", 4usize), ("\n\n", 2usize), ("\r\r", 2usize)];
+    let (pos, len) = separators
+        .iter()
+        .filter_map(|(separator, len)| buffer.find(separator).map(|pos| (pos, *len)))
+        .min_by_key(|(pos, len)| (*pos, *len))?;
+    let frame = buffer[..pos].to_owned();
+    buffer.drain(..pos + len);
+    Some(frame)
+}
+
+/// Parse one SSE frame (one or more `data:` lines). Returns `Ok(true)` when the
+/// `[DONE]` sentinel was seen. Text content deltas are pushed to `sink`; tool
+/// call fragments are folded into `acc` by index.
+fn process_sse_frame(
+    frame: &str,
+    acc: &mut StreamAccumulator,
+    sink: &mut dyn crate::model::DeltaSink,
+) -> Result<bool, ModelError> {
+    for line in frame.lines() {
+        let line = line.trim_start();
+        let Some(data) = line.strip_prefix("data:") else {
+            continue; // ignore comments / event: / id: lines
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            return Ok(true);
+        }
+        if data.is_empty() {
+            continue;
+        }
+        let chunk: StreamChunk = serde_json::from_str(data)
+            .map_err(|err| ModelError::Protocol(format!("invalid stream chunk: {err}")))?;
+        for choice in chunk.choices {
+            if let Some(text) = choice.delta.content {
+                if !text.is_empty() {
+                    sink.on_text(&text);
+                    acc.text.push_str(&text);
+                }
+            }
+            for call in choice.delta.tool_calls {
+                acc.fold_tool_call(call);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Accumulates a streamed response: text plus per-index tool-call fragments.
+#[derive(Default)]
+struct StreamAccumulator {
+    text: String,
+    /// Keyed by the stream's tool_call `index`, preserving arrival order.
+    tool_calls: Vec<StreamToolCall>,
+}
+
+struct StreamToolCall {
+    index: u32,
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl StreamAccumulator {
+    fn fold_tool_call(&mut self, delta: StreamToolCallDelta) {
+        let index = delta.index;
+        let slot = match self.tool_calls.iter_mut().find(|c| c.index == index) {
+            Some(slot) => slot,
+            None => {
+                self.tool_calls.push(StreamToolCall {
+                    index,
+                    id: String::new(),
+                    name: String::new(),
+                    arguments: String::new(),
+                });
+                self.tool_calls
+                    .last_mut()
+                    .expect("just pushed a tool call slot")
+            }
+        };
+        if let Some(id) = delta.id {
+            if !id.is_empty() {
+                slot.id = id;
+            }
+        }
+        if let Some(function) = delta.function {
+            if let Some(name) = function.name {
+                if !name.is_empty() {
+                    slot.name = name;
+                }
+            }
+            if let Some(args) = function.arguments {
+                slot.arguments.push_str(&args);
+            }
+        }
+    }
+
+    fn into_reply(self) -> Result<ModelReply, ModelError> {
+        let mut tool_calls = Vec::with_capacity(self.tool_calls.len());
+        for call in self.tool_calls {
+            let label = if call.id.is_empty() {
+                format!("index {}", call.index)
+            } else {
+                call.id.clone()
+            };
+            let args = parse_streamed_arguments(&call.arguments, &label)?;
+            let call_id = if call.id.is_empty() {
+                format!("call_{}", call.index)
+            } else {
+                call.id
+            };
+            tool_calls.push(ToolCall {
+                call_id,
+                name: call.name,
+                args,
+            });
+        }
+        let text = (!self.text.is_empty()).then_some(self.text);
+        Ok(ModelReply { text, tool_calls })
     }
 }
 
@@ -269,10 +489,63 @@ struct ResponseFunction {
     arguments: Option<Value>,
 }
 
+// --- Streaming (SSE) response shapes ---
+
+#[derive(Debug, Deserialize)]
+struct StreamChunk {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: StreamDelta,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StreamDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<StreamToolCallDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamToolCallDelta {
+    #[serde(default)]
+    index: u32,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<StreamFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    /// Arguments arrive as string fragments across chunks and are concatenated.
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::DeltaSink;
     use crate::taskmemo::detailbook::{DetailKind, DetailRef};
+
+    #[derive(Default)]
+    struct CollectSink {
+        text: String,
+    }
+
+    impl DeltaSink for CollectSink {
+        fn on_text(&mut self, delta: &str) {
+            self.text.push_str(delta);
+        }
+    }
 
     fn client(image_support: bool) -> OpenAiClient {
         OpenAiClient::new("http://localhost", "test", "fake").with_image_support(image_support)
@@ -387,5 +660,82 @@ mod tests {
             client(true).message_json(&message),
             Err(ModelError::ImageInNonUserMessage(role)) if role == "system"
         ));
+    }
+
+    #[test]
+    fn sse_frames_accept_lf_crlf_and_cr_separators() {
+        for separator in ["\n\n", "\r\n\r\n", "\r\r"] {
+            let mut buffer = format!("data: first{separator}data: second");
+            assert_eq!(take_sse_frame(&mut buffer).as_deref(), Some("data: first"));
+            assert_eq!(buffer, "data: second");
+        }
+
+        let mut split = "data: first\r\n\r".to_string();
+        assert_eq!(take_sse_frame(&mut split), None);
+        split.push('\n');
+        assert_eq!(take_sse_frame(&mut split).as_deref(), Some("data: first"));
+    }
+
+    #[test]
+    fn streamed_text_and_tool_arguments_are_accumulated_by_index() {
+        let mut acc = StreamAccumulator::default();
+        let mut sink = CollectSink::default();
+        let chunks = [
+            json!({"choices": [{"delta": {"content": "hel"}}]}),
+            json!({"choices": [{"delta": {"content": "lo"}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call_1",
+                "function": {"name": "read_file", "arguments": "{\"pa"}
+            }]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0,
+                "function": {"arguments": "th\":\"a.txt\"}"}
+            }]}}]}),
+        ];
+        for chunk in chunks {
+            let frame = format!("data: {chunk}");
+            assert!(!process_sse_frame(&frame, &mut acc, &mut sink).unwrap());
+        }
+
+        assert_eq!(sink.text, "hello");
+        let reply = acc.into_reply().unwrap();
+        assert_eq!(reply.text.as_deref(), Some("hello"));
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0].call_id, "call_1");
+        assert_eq!(reply.tool_calls[0].name, "read_file");
+        assert_eq!(reply.tool_calls[0].args, json!({"path": "a.txt"}));
+    }
+
+    #[test]
+    fn multiple_data_lines_in_one_frame_are_all_applied() {
+        let first = json!({"choices": [{"delta": {"content": "a"}}]});
+        let second = json!({"choices": [{"delta": {"content": "b"}}]});
+        let frame = format!("data: {first}\ndata: {second}");
+        let mut acc = StreamAccumulator::default();
+        let mut sink = CollectSink::default();
+        process_sse_frame(&frame, &mut acc, &mut sink).unwrap();
+        assert_eq!(sink.text, "ab");
+        assert_eq!(acc.into_reply().unwrap().text.as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn a_truncated_tool_argument_stream_is_a_protocol_error() {
+        let chunk = json!({"choices": [{"delta": {"tool_calls": [{
+            "index": 0,
+            "id": "call_1",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"a"}
+        }]}}]});
+        let mut acc = StreamAccumulator::default();
+        let mut sink = CollectSink::default();
+        process_sse_frame(&format!("data: {chunk}"), &mut acc, &mut sink).unwrap();
+        assert!(matches!(acc.into_reply(), Err(ModelError::Protocol(_))));
+    }
+
+    #[test]
+    fn the_done_sentinel_ends_the_stream() {
+        let mut acc = StreamAccumulator::default();
+        let mut sink = CollectSink::default();
+        assert!(process_sse_frame("data: [DONE]", &mut acc, &mut sink).unwrap());
     }
 }

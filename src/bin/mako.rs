@@ -45,6 +45,9 @@ struct Cli {
     escape_hatch_tools: Vec<String>,
     http_allow_ips: Vec<ipnet::IpNet>,
     shell_allow_network: bool,
+    system_prompt: Option<String>,
+    system_prompt_append: Vec<String>,
+    disable_system_prompt: bool,
 }
 
 async fn run() -> Result<(), EngineError> {
@@ -78,6 +81,11 @@ async fn run() -> Result<(), EngineError> {
     }
     config.profile.shell_allow_network = cli.shell_allow_network;
     config.worker_path = cli.worker_path;
+    if let Some(prompt) = cli.system_prompt {
+        config.system_prompt = prompt;
+    }
+    config.system_prompt_append = cli.system_prompt_append;
+    config.disable_system_prompt = cli.disable_system_prompt;
 
     let client = OpenAiClient::new(cli.base_url, cli.api_key, cli.model)
         .with_timeout(Duration::from_secs(120));
@@ -126,6 +134,7 @@ async fn consume_events(
     events: &mut EventStream,
     crash_after_event: Option<u64>,
 ) -> Result<(), EngineError> {
+    let mut streamed = false;
     while let Some(envelope) = events.recv().await {
         if Some(envelope.seq) == crash_after_event {
             eprintln!("crashing after event seq {}", envelope.seq);
@@ -133,8 +142,33 @@ async fn consume_events(
         }
 
         match envelope.event {
-            Event::Text { text } => println!("assistant: {text}"),
+            Event::TextDelta { text } => {
+                if !streamed {
+                    print!("assistant: ");
+                    streamed = true;
+                }
+                print!("{text}");
+                let _ = io::stdout().flush();
+            }
+            Event::StreamReset => {
+                if streamed {
+                    println!();
+                    streamed = false;
+                }
+            }
+            Event::Text { text } => {
+                if streamed {
+                    println!();
+                    streamed = false;
+                } else {
+                    println!("assistant: {text}");
+                }
+            }
             Event::ActionRequest { tool, args, .. } => {
+                if streamed {
+                    println!();
+                    streamed = false;
+                }
                 println!("action: {tool} {args}");
             }
             Event::NeedConfirm {
@@ -142,6 +176,10 @@ async fn consume_events(
                 tool,
                 args,
             } => {
+                if streamed {
+                    println!();
+                    streamed = false;
+                }
                 println!("confirm {tool} {args}? [y/N]");
                 let approved = prompt_yes_no().await;
                 handle
@@ -157,15 +195,27 @@ async fn consume_events(
             }
             Event::ActionResult {
                 summary, is_error, ..
-            } => println!(
-                "result{}: {summary}",
-                if is_error { " (error)" } else { "" }
-            ),
+            } => {
+                if streamed {
+                    println!();
+                    streamed = false;
+                }
+                println!(
+                    "result{}: {summary}",
+                    if is_error { " (error)" } else { "" }
+                );
+            }
             Event::Done { answer, turns } => {
+                if streamed {
+                    println!();
+                }
                 println!("done after {turns} turn(s): {answer}");
                 return Ok(());
             }
             Event::Error { message } => {
+                if streamed {
+                    println!();
+                }
                 eprintln!("error: {message}");
                 return Ok(());
             }
@@ -216,6 +266,9 @@ fn parse_args() -> Result<Cli, EngineError> {
     let mut escape_hatch_tools = Vec::new();
     let mut http_allow_ips = Vec::new();
     let mut shell_allow_network = false;
+    let mut system_prompt = None;
+    let mut system_prompt_append = Vec::new();
+    let mut disable_system_prompt = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -278,6 +331,13 @@ fn parse_args() -> Result<Cli, EngineError> {
                 })?);
             }
             "--shell-network" => shell_allow_network = true,
+            "--system-prompt" => {
+                system_prompt = Some(next_arg(&mut args, "--system-prompt")?);
+            }
+            "--append-system-prompt" => {
+                system_prompt_append.push(next_arg(&mut args, "--append-system-prompt")?);
+            }
+            "--no-system-prompt" => disable_system_prompt = true,
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -330,6 +390,9 @@ fn parse_args() -> Result<Cli, EngineError> {
         escape_hatch_tools,
         http_allow_ips,
         shell_allow_network,
+        system_prompt,
+        system_prompt_append,
+        disable_system_prompt,
     })
 }
 
@@ -373,6 +436,9 @@ fn print_help() {
          --cred-deny PATH        denied credential path (repeatable)\n\
          --escape-hatch NAME     tool that always asks and skips the OS sandbox (repeatable)\n\
          --http-allow-ip CIDR    HTTP IP/CIDR allowlist entry (repeatable)\n\
-         --shell-network         allow shell network access"
+         --shell-network         allow shell network access\n\
+         --system-prompt TEXT    override the core default system prompt\n\
+         --append-system-prompt TEXT  append a section to the system prompt (repeatable)\n\
+         --no-system-prompt      send no system message at all"
     );
 }

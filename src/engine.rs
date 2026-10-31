@@ -4,7 +4,7 @@
 //! survive a crash is first appended to the TaskLine (and fsynced); raw tool
 //! output is stored in the DetailBook and referenced from the journal.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -18,7 +18,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use uuid::Uuid;
 
 use crate::event::{Decision, Event, EventEnvelope, RunStatus};
-use crate::model::{ContentBlock, ImageSource, Message, ModelClient, ModelReply};
+use crate::model::{ContentBlock, DeltaSink, ImageSource, Message, ModelClient, ModelReply};
 use crate::taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 use crate::taskmemo::envelope::{export_taskmemo, load_taskmemo, Envelope, EnvelopeError};
 use crate::taskmemo::taskline::{
@@ -26,8 +26,8 @@ use crate::taskmemo::taskline::{
 };
 use crate::taskmemo::{ImageError, LoadError, TaskInput};
 use crate::tools::{
-    check_permission, default_profile, sandbox, validate_profile, ApprovalMode, Profile,
-    ToolConfig, ToolEffect, ToolOutput, ToolRegistry, ToolSpec,
+    check_permission_with_execution, default_profile, sandbox, validate_profile, ApprovalMode,
+    Profile, ToolConfig, ToolEffect, ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
 };
 
 /// Maximum amount of a tool result placed in the model view. The full result
@@ -43,6 +43,11 @@ pub struct EngineConfig {
     pub worker_path: Option<PathBuf>,
     pub max_turns: u32,
     pub system_prompt: String,
+    /// Sections appended after the (default or host-overridden) prompt. Used by
+    /// scenario packs and v5 Skills; v7 only provides the slot.
+    pub system_prompt_append: Vec<String>,
+    /// Explicit opt-out: when true, no system message is sent at all.
+    pub disable_system_prompt: bool,
     pub model_timeout: Duration,
     pub tool_timeout: Duration,
     pub max_output_bytes: usize,
@@ -61,7 +66,9 @@ impl EngineConfig {
             taskdir,
             worker_path: None,
             max_turns: 20,
-            system_prompt: "You are a helpful agent operating on a task workspace. Use tools when they are needed, and stop with a final answer when the task is complete.".into(),
+            system_prompt: String::new(),
+            system_prompt_append: Vec::new(),
+            disable_system_prompt: false,
             model_timeout: Duration::from_secs(120),
             tool_timeout: Duration::from_secs(30),
             max_output_bytes: 8 * 1024 * 1024,
@@ -142,10 +149,67 @@ pub enum EngineError {
 }
 
 /// Public engine handle. It is cheap to clone: all durable state is shared
-/// through `EngineInner`.
+/// through `EngineInner`. The auto-started-run receiver is shared behind a
+/// mutex so clones observe the same stream of queue-drained runs.
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<EngineInner>,
+    auto_run_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<(RunHandle, EventStream)>>>,
+}
+
+/// One entry waiting in the input queue, tagged with a stable id so the host
+/// can cancel a specific pending item.
+#[derive(Debug, Clone)]
+pub struct QueuedInput {
+    pub id: u64,
+    pub goal: String,
+}
+
+/// A per-task FIFO of host inputs submitted while a run was in flight.
+///
+/// It is in-memory and volatile by design (v6 design §2, 洞3): a queued item
+/// is not yet a run and therefore not a fact, so it is never journaled and
+/// does not survive a restart. Only runs recorded in the journal are
+/// recovered; pending queue items are lost on crash. The host keeps its own
+/// draft if it wants "remember what I hadn't sent".
+#[derive(Default)]
+struct InputQueue {
+    items: VecDeque<(u64, TaskInput)>,
+    next_id: u64,
+}
+
+impl InputQueue {
+    fn push(&mut self, input: TaskInput) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.push_back((id, input));
+        id
+    }
+
+    fn push_front(&mut self, id: u64, input: TaskInput) {
+        self.items.push_front((id, input));
+    }
+
+    fn pop_front(&mut self) -> Option<(u64, TaskInput)> {
+        self.items.pop_front()
+    }
+
+    /// Remove a not-yet-executed item by id. Returns true if it was present.
+    fn cancel(&mut self, id: u64) -> bool {
+        let before = self.items.len();
+        self.items.retain(|(item_id, _)| *item_id != id);
+        self.items.len() != before
+    }
+
+    fn snapshot(&self) -> Vec<QueuedInput> {
+        self.items
+            .iter()
+            .map(|(id, input)| QueuedInput {
+                id: *id,
+                goal: input.goal.clone(),
+            })
+            .collect()
+    }
 }
 
 struct EngineInner {
@@ -155,6 +219,37 @@ struct EngineInner {
     taskline: Arc<Mutex<FsTaskLine>>,
     detailbook: Arc<Mutex<FsDetailBook>>,
     active_run: Mutex<Option<String>>,
+    /// Per-task input queue (in-memory, volatile — see `InputQueue`). Shared
+    /// with each `RunHandle` so a steer that arrives after the run has
+    /// finished can self-downgrade into a queue item (v6 design §3 洞4).
+    queue: Arc<Mutex<InputQueue>>,
+    /// Sending end for runs the engine auto-starts by draining the queue after
+    /// a previous run reached a terminal state. The host receives them via
+    /// `Engine::next_run` (which owns the receiving end).
+    auto_run_tx: mpsc::UnboundedSender<(RunHandle, EventStream)>,
+}
+
+impl EngineInner {
+    /// Append a host input to the per-task queue. If no run is in flight, no
+    /// terminal state will ever drain the queue, so drain it now — running the
+    /// head item immediately is exactly what would have happened had a run
+    /// just finished. A task with no journal at all has nothing to continue
+    /// from; reject instead of leaving a permanently pending item behind.
+    fn enqueue_input(self: &Arc<Self>, input: TaskInput) -> Result<u64, EngineError> {
+        if input.goal.trim().is_empty() {
+            return Err(EngineError::InvalidGoal);
+        }
+        let id = lock(&self.queue).push(input);
+        if lock(&self.active_run).is_none() {
+            if let Err(err) = drain_queue(self) {
+                if matches!(err, EngineError::NoRun) {
+                    lock(&self.queue).cancel(id);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(id)
+    }
 }
 
 /// Host-facing event stream.
@@ -176,14 +271,27 @@ impl EventStream {
     }
 }
 
+/// Result of a steering attempt (v6 design §3 洞4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerOutcome {
+    /// The message was injected into the still-running run and will be folded
+    /// into the next advancement step.
+    Injected,
+    /// The run had already finished; the message was downgraded into an input
+    /// queue item with the given id (equivalent to enqueueing the next run).
+    Queued(u64),
+}
+
 /// A control handle for one run.
 #[derive(Clone)]
 pub struct RunHandle {
     run_id: String,
     control: mpsc::UnboundedSender<ControlMessage>,
     status: Arc<Mutex<RunStatus>>,
-    taskline: Arc<Mutex<FsTaskLine>>,
-    detailbook: Arc<Mutex<FsDetailBook>>,
+    /// The engine this run belongs to. Used to downgrade a steer that lost the
+    /// terminal race into a queued input (v6 design §3 洞4) and to drain that
+    /// queue immediately, so the downgraded input is not stranded.
+    inner: Arc<EngineInner>,
 }
 
 impl RunHandle {
@@ -206,6 +314,35 @@ impl RunHandle {
             .map_err(|_| EngineError::RunClosed)
     }
 
+    /// Inject a steering message into the running run. It is folded into the
+    /// next advancement step and journaled as that step's user input.
+    ///
+    /// Terminal race (v6 design §3 洞4): if the run has already finished (its
+    /// control channel is closed), the steer cannot reach a next step. Rather
+    /// than dropping it or erroring, it is downgraded into an input-queue item
+    /// — equivalent to "send this as the next run". The returned
+    /// [`SteerOutcome`] tells the host which path was taken so its UI can
+    /// reflect that the message became a queued input instead of steering the
+    /// (now finished) run.
+    pub async fn steer(&self, text: &str) -> Result<SteerOutcome, EngineError> {
+        if text.trim().is_empty() {
+            return Err(EngineError::InvalidGoal);
+        }
+        match self.control.send(ControlMessage::Steer {
+            text: text.to_owned(),
+        }) {
+            Ok(()) => Ok(SteerOutcome::Injected),
+            Err(_) => {
+                // Run already terminal: downgrade to a queued input. Because
+                // no later run is guaranteed to exist, the enqueue drains the
+                // queue itself when the engine is idle; otherwise the queue
+                // item waits for the run that is still finishing to drain it.
+                let id = self.inner.enqueue_input(TaskInput::text(text))?;
+                Ok(SteerOutcome::Queued(id))
+            }
+        }
+    }
+
     pub fn status(&self) -> RunStatus {
         *lock(&self.status)
     }
@@ -213,8 +350,8 @@ impl RunHandle {
     /// Export a stable snapshot. `upto_seq` is inclusive and refers to the
     /// journal sequence, not the host event sequence.
     pub async fn export(&self, upto_seq: Option<u64>) -> Result<Envelope, EngineError> {
-        let taskline = lock(&self.taskline);
-        let detailbook = lock(&self.detailbook);
+        let taskline = lock(&self.inner.taskline);
+        let detailbook = lock(&self.inner.detailbook);
         export_taskmemo(&taskline, &detailbook, upto_seq).map_err(EngineError::from)
     }
 }
@@ -280,6 +417,7 @@ impl Engine {
         taskline: FsTaskLine,
         detailbook: FsDetailBook,
     ) -> Self {
+        let (auto_run_tx, auto_run_rx) = mpsc::unbounded_channel();
         Self {
             inner: Arc::new(EngineInner {
                 config,
@@ -288,7 +426,10 @@ impl Engine {
                 taskline: Arc::new(Mutex::new(taskline)),
                 detailbook: Arc::new(Mutex::new(detailbook)),
                 active_run: Mutex::new(None),
+                queue: Arc::new(Mutex::new(InputQueue::default())),
+                auto_run_tx,
             }),
+            auto_run_rx: Arc::new(tokio::sync::Mutex::new(auto_run_rx)),
         }
     }
 
@@ -431,12 +572,65 @@ impl Engine {
         drop(active);
         Ok(spawn_run(self.inner.clone(), run_id, true))
     }
+
+    /// Enqueue a host input while a run may still be in flight. The input is
+    /// not executed now; it joins a per-task FIFO and runs (via continue_task
+    /// semantics) once the current run reaches a terminal state. Returns the
+    /// queue item id, usable with [`Engine::cancel_queued`].
+    ///
+    /// The queue is in-memory and volatile (v6 design §2): queued items are
+    /// never journaled and do not survive a restart.
+    pub fn enqueue_input(&self, input: TaskInput) -> Result<u64, EngineError> {
+        self.inner.enqueue_input(input)
+    }
+
+    /// Enqueue a plain-text goal. Convenience over [`Engine::enqueue_input`].
+    pub fn enqueue(&self, goal: impl Into<String>) -> Result<u64, EngineError> {
+        self.enqueue_input(TaskInput::text(goal))
+    }
+
+    /// Remove a not-yet-executed queued input by id. Returns true if it was
+    /// still pending (false if already executed or unknown).
+    pub fn cancel_queued(&self, id: u64) -> bool {
+        lock(&self.inner.queue).cancel(id)
+    }
+
+    /// A snapshot of the pending input queue, head first. This is the single
+    /// source of truth: every host sees the same queue because core owns it.
+    pub fn queued(&self) -> Vec<QueuedInput> {
+        lock(&self.inner.queue).snapshot()
+    }
+
+    /// Receive the next run the engine auto-started by draining the input
+    /// queue after a previous run finished. Returns `None` when the engine is
+    /// dropped. The host polls this to obtain the handle + event stream of a
+    /// queued input that has begun executing.
+    pub async fn next_run(&self) -> Option<(RunHandle, EventStream)> {
+        let mut rx = self.auto_run_rx.lock().await;
+        rx.recv().await
+    }
+
+    /// Non-blocking variant of [`Engine::next_run`].
+    pub fn try_next_run(&self) -> Option<(RunHandle, EventStream)> {
+        match self.auto_run_rx.try_lock() {
+            Ok(mut rx) => rx.try_recv().ok(),
+            Err(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ControlMessage {
-    Decision { call_id: String, decision: Decision },
+    Decision {
+        call_id: String,
+        decision: Decision,
+    },
     Cancel,
+    /// A user message injected into the running run to steer the next
+    /// advancement step. See v6 design §3.
+    Steer {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,6 +642,10 @@ enum StartMode {
 struct ControlInbox {
     rx: mpsc::UnboundedReceiver<ControlMessage>,
     decisions: HashMap<String, Decision>,
+    /// Steering messages received from the host, in arrival order, waiting to
+    /// be folded into the next advancement step's messages. Drained by
+    /// `take_steers`. See v6 design §3.
+    steers: VecDeque<String>,
     cancelled: bool,
     rx_open: bool,
 }
@@ -457,23 +655,47 @@ impl ControlInbox {
         Self {
             rx,
             decisions: HashMap::new(),
+            steers: VecDeque::new(),
             cancelled: false,
             rx_open: true,
         }
     }
 
     /// Consume all already-queued control messages. Returns true after the
-    /// host requested cancellation.
+    /// host requested cancellation. Steering and decisions seen along the way
+    /// are buffered (not dropped) for later consumption.
     fn take_cancelled(&mut self) -> bool {
         while self.rx_open {
             match self.rx.try_recv() {
-                Ok(ControlMessage::Cancel) => {
-                    self.cancelled = true;
+                Ok(msg) => self.absorb(Some(msg)),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.rx_open = false;
                     break;
                 }
-                Ok(ControlMessage::Decision { call_id, decision }) => {
-                    self.decisions.insert(call_id, decision);
-                }
+            }
+            if self.cancelled {
+                break;
+            }
+        }
+        self.cancelled
+    }
+
+    /// Drain buffered steering messages in arrival order. Callers fold these
+    /// into the next advancement step as user messages.
+    fn take_steers(&mut self) -> Vec<String> {
+        self.steers.drain(..).collect()
+    }
+
+    /// After the run loop has ended, move every steer that is still buffered
+    /// or still sitting in the control channel into the engine input queue, in
+    /// arrival order. This closes the terminal-race window where a steer was
+    /// accepted by the channel but has no next step to consume it (v6 design
+    /// §3 洞4). Decisions/cancels seen here are irrelevant to a finished run.
+    fn drain_remaining_steers(&mut self, queue: &Arc<Mutex<InputQueue>>) {
+        while self.rx_open {
+            match self.rx.try_recv() {
+                Ok(msg) => self.absorb(Some(msg)),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.rx_open = false;
@@ -481,7 +703,13 @@ impl ControlInbox {
                 }
             }
         }
-        self.cancelled
+        if self.steers.is_empty() {
+            return;
+        }
+        let mut q = lock(queue);
+        for text in self.steers.drain(..) {
+            q.push(TaskInput::text(text));
+        }
     }
 
     fn take_decision(&mut self, call_id: &str) -> Option<Decision> {
@@ -511,15 +739,9 @@ impl ControlInbox {
             tokio::select! {
                 _ = tokio::time::sleep(deadline - now) => return DecisionWait::Timeout,
                 msg = self.rx.recv(), if rx_open => {
-                    match msg {
-                        Some(ControlMessage::Decision { call_id: got, decision }) => {
-                            self.decisions.insert(got, decision);
-                        }
-                        Some(ControlMessage::Cancel) => {
-                            self.cancelled = true;
-                            return DecisionWait::Cancelled;
-                        }
-                        None => self.rx_open = false,
+                    self.absorb(msg);
+                    if self.cancelled {
+                        return DecisionWait::Cancelled;
                     }
                 }
             }
@@ -528,18 +750,14 @@ impl ControlInbox {
 
     async fn wait_cancelled(&mut self) {
         while self.rx_open {
-            match self.rx.recv().await {
-                Some(ControlMessage::Cancel) => {
-                    self.cancelled = true;
-                    return;
-                }
-                Some(ControlMessage::Decision { call_id, decision }) => {
-                    self.decisions.insert(call_id, decision);
-                }
-                None => {
-                    self.rx_open = false;
-                    break;
-                }
+            let msg = self.rx.recv().await;
+            let closed = msg.is_none();
+            self.absorb(msg);
+            if self.cancelled {
+                return;
+            }
+            if closed {
+                break;
             }
         }
         // With no control channel left there can be no cancellation. Keep the
@@ -572,18 +790,69 @@ impl ControlInbox {
                 }
                 _ = &mut timer => return ChatOutcome::Timeout,
                 msg = self.rx.recv(), if rx_open => {
-                    match msg {
-                        Some(ControlMessage::Decision { call_id, decision }) => {
-                            self.decisions.insert(call_id, decision);
-                        }
-                        Some(ControlMessage::Cancel) => {
-                            self.cancelled = true;
-                            return ChatOutcome::Cancelled;
-                        }
-                        None => self.rx_open = false,
+                    self.absorb(msg);
+                    if self.cancelled {
+                        return ChatOutcome::Cancelled;
                     }
                 }
             }
+        }
+    }
+
+    /// Streaming counterpart to `chat`. Races the streaming model call against
+    /// the control channel and timeout exactly like `chat`, while the client
+    /// pushes text deltas into `sink` as the stream arrives. On any stream
+    /// failure the caller falls back to non-streaming `chat`.
+    async fn chat_stream(
+        &mut self,
+        model: &dyn ModelClient,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        sink: &mut dyn DeltaSink,
+        timeout: Duration,
+    ) -> ChatOutcome {
+        if self.take_cancelled() {
+            return ChatOutcome::Cancelled;
+        }
+
+        let future = model.chat_stream(messages, tools, sink);
+        tokio::pin!(future);
+        let mut timer = Box::pin(tokio::time::sleep(timeout));
+        loop {
+            let rx_open = self.rx_open;
+            tokio::select! {
+                result = &mut future => {
+                    return match result {
+                        Ok(reply) => ChatOutcome::Reply(reply),
+                        Err(err) => ChatOutcome::Failed(err.to_string()),
+                    };
+                }
+                _ = &mut timer => return ChatOutcome::Timeout,
+                msg = self.rx.recv(), if rx_open => {
+                    self.absorb(msg);
+                    if self.cancelled {
+                        return ChatOutcome::Cancelled;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fold one received control message into inbox state. `Cancel` sets the
+    /// cancelled flag; `Decision` is buffered; `Steer` is queued for the next
+    /// advancement step; a closed channel flips `rx_open`.
+    fn absorb(&mut self, msg: Option<ControlMessage>) {
+        match msg {
+            Some(ControlMessage::Decision { call_id, decision }) => {
+                self.decisions.insert(call_id, decision);
+            }
+            Some(ControlMessage::Cancel) => {
+                self.cancelled = true;
+            }
+            Some(ControlMessage::Steer { text }) => {
+                self.steers.push_back(text);
+            }
+            None => self.rx_open = false,
         }
     }
 }
@@ -660,6 +929,35 @@ impl EventEmitter {
     }
 }
 
+/// A `DeltaSink` that forwards each streamed text slice to the host as an
+/// `Event::TextDelta`, and remembers whether any delta was emitted this turn
+/// (so a later fallback knows to send a `StreamReset`).
+struct EmitSink<'a> {
+    emitter: &'a mut EventEmitter,
+    emitted_any: bool,
+}
+
+impl<'a> EmitSink<'a> {
+    fn new(emitter: &'a mut EventEmitter) -> Self {
+        Self {
+            emitter,
+            emitted_any: false,
+        }
+    }
+}
+
+impl DeltaSink for EmitSink<'_> {
+    fn on_text(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        self.emitted_any = true;
+        self.emitter.emit(Event::TextDelta {
+            text: delta.to_owned(),
+        });
+    }
+}
+
 fn spawn_run(inner: Arc<EngineInner>, run_id: String, resume: bool) -> (RunHandle, EventStream) {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (control_tx, control_rx) = mpsc::unbounded_channel();
@@ -669,8 +967,7 @@ fn spawn_run(inner: Arc<EngineInner>, run_id: String, resume: bool) -> (RunHandl
         run_id: run_id.clone(),
         control: control_tx,
         status: status.clone(),
-        taskline: inner.taskline.clone(),
-        detailbook: inner.detailbook.clone(),
+        inner: inner.clone(),
     };
     tokio::spawn(async move {
         run_task(
@@ -700,7 +997,95 @@ async fn run_task(
             reason: err.to_string(),
         },
     };
-    finalize(inner, run_id, status, emitter, outcome).await;
+    // Terminal race (v6 design §3 洞4): the run has stopped advancing, so any
+    // steer still buffered in the inbox — or that arrived after the loop
+    // exited but before the control channel closes — has no next step to join.
+    // Downgrade each into a queue item so it is neither lost nor erroring.
+    inbox.drain_remaining_steers(&inner.queue);
+    finalize(inner.clone(), run_id, status, emitter, outcome).await;
+    // The run has reached a terminal state and released the active slot.
+    // Drain the next queued input, if any, as a follow-up run (v6 design §2).
+    let _ = drain_queue(&inner);
+}
+
+/// After a run finishes, start the next queued input (if any) via continue_task
+/// semantics and hand its `(RunHandle, EventStream)` to the host through the
+/// engine's auto-run channel. One item is drained per terminal run; the next
+/// drains when this follow-up run itself finishes, preserving FIFO order with
+/// one active run at a time.
+fn drain_queue(inner: &Arc<EngineInner>) -> Result<(), EngineError> {
+    let (id, input) = {
+        let mut queue = lock(&inner.queue);
+        match queue.pop_front() {
+            Some(entry) => entry,
+            None => return Ok(()),
+        }
+    };
+
+    match start_queued_run(inner, input.clone()) {
+        Ok(started) => {
+            // If the host dropped the engine (receiver gone), stop draining —
+            // there is no one to receive follow-up runs.
+            let _ = inner.auto_run_tx.send(started);
+            Ok(())
+        }
+        Err(err) => {
+            // Do not silently lose a host input. A transient race (for
+            // example, a host-started continue_task winning the active slot)
+            // is retried when that run later finishes and drains the queue.
+            // A permanently invalid item stays visible and cancellable.
+            lock(&inner.queue).push_front(id, input);
+            Err(err)
+        }
+    }
+}
+
+/// Start a queued input as a continuation run. Mirrors `start_run`'s Continue
+/// branch but sources the goal from the queue instead of a host call.
+fn start_queued_run(
+    inner: &Arc<EngineInner>,
+    input: TaskInput,
+) -> Result<(RunHandle, EventStream), EngineError> {
+    if input.goal.trim().is_empty() {
+        return Err(EngineError::InvalidGoal);
+    }
+
+    let mut active = lock(&inner.active_run);
+    if let Some(run_id) = active.as_ref() {
+        return Err(EngineError::RunAlreadyActive(run_id.clone()));
+    }
+
+    let entries = inner.replay()?;
+    let view = TaskView::from_journal(&entries);
+    if entries.is_empty() {
+        return Err(EngineError::NoRun);
+    }
+    if !view.status.is_terminal() {
+        return Err(EngineError::UnfinishedRun(
+            latest_run_id(&entries).unwrap_or_default(),
+        ));
+    }
+    hydrate(inner, &entries, &HashSet::new())?;
+
+    let run_id = Uuid::new_v4().to_string();
+    let run_number = entries
+        .iter()
+        .filter(|entry| matches!(&entry.event, TaskEvent::RunStarted { .. }))
+        .count() as u32
+        + 1;
+    let images = inner.normalize_host_images(input.images)?;
+    let mut taskline = lock(&inner.taskline);
+    taskline.append(TaskEvent::RunStarted {
+        run_id: run_id.clone(),
+        goal: input.goal,
+        images,
+        run_number,
+    })?;
+    drop(taskline);
+    *active = Some(run_id.clone());
+    drop(active);
+
+    Ok(spawn_run(inner.clone(), run_id, false))
 }
 
 async fn run_loop(
@@ -814,16 +1199,22 @@ async fn run_loop(
             turn_id
         };
 
+        // Fold any steering messages the host injected into this run as user
+        // messages for this advancement step, and journal each one. A Steered
+        // event sits between two batches (right after TurnStarted, before this
+        // turn's AssistantAction) so batch_end/hydrate see it as the next
+        // step's user input, not as something inside the previous batch. See
+        // v6 design §3.
+        for steer in inbox.take_steers() {
+            inner.append(TaskEvent::Steered {
+                turn_id,
+                text: steer.clone(),
+            })?;
+            messages.push(Message::user(steer));
+        }
+
         let tool_specs = inner.tools.specs();
-        let reply = match inbox
-            .chat(
-                inner.model.as_ref(),
-                &messages,
-                &tool_specs,
-                inner.config.model_timeout,
-            )
-            .await
-        {
+        let reply = match advance(inner, inbox, emitter, &messages, &tool_specs).await {
             ChatOutcome::Reply(reply) => reply,
             ChatOutcome::Cancelled => {
                 return Ok(LoopOutcome::Cancelled { reason: None });
@@ -888,6 +1279,59 @@ async fn run_loop(
     }
 }
 
+/// Run one model advancement step, preferring the streaming path when the
+/// client supports it. On a stream failure the engine discards any deltas it
+/// already showed (emitting `StreamReset`) and retries non-streaming, so the
+/// host never keeps a half-streamed answer alongside the retried whole text.
+/// Cancellation and timeout are returned as-is (no fallback): cancel is the
+/// host's intent, and a timed-out stream would only time out again.
+async fn advance(
+    inner: &EngineInner,
+    inbox: &mut ControlInbox,
+    emitter: &mut EventEmitter,
+    messages: &[Message],
+    tool_specs: &[ToolSpec],
+) -> ChatOutcome {
+    if inner.model.supports_streaming() {
+        let emitted_any;
+        let stream_outcome = {
+            let mut sink = EmitSink::new(emitter);
+            let outcome = inbox
+                .chat_stream(
+                    inner.model.as_ref(),
+                    messages,
+                    tool_specs,
+                    &mut sink,
+                    inner.config.model_timeout,
+                )
+                .await;
+            emitted_any = sink.emitted_any;
+            outcome
+        };
+        match stream_outcome {
+            ChatOutcome::Reply(reply) => return ChatOutcome::Reply(reply),
+            ChatOutcome::Cancelled => return ChatOutcome::Cancelled,
+            ChatOutcome::Timeout => return ChatOutcome::Timeout,
+            ChatOutcome::Failed(_) => {
+                // Fall through to the non-streaming retry below. Discard any
+                // deltas already shown for this turn first.
+                if emitted_any {
+                    emitter.emit(Event::StreamReset);
+                }
+            }
+        }
+    }
+
+    inbox
+        .chat(
+            inner.model.as_ref(),
+            messages,
+            tool_specs,
+            inner.config.model_timeout,
+        )
+        .await
+}
+
 async fn execute_batch(
     inner: &EngineInner,
     batch: &Batch,
@@ -922,12 +1366,14 @@ async fn execute_batch(
             continue;
         };
         let effect = tool_ref.effect();
+        let execution = tool_ref.execution();
 
-        if let Err(err) = check_permission(
+        if let Err(err) = check_permission_with_execution(
             &inner.config.profile,
             call,
             effect,
             &inner.config.workspace_root,
+            execution,
         ) {
             record_tool_output(
                 inner,
@@ -1022,8 +1468,11 @@ async fn execute_batch(
 
         let skip_os_sandbox = escape_hatch || unsupported_full_responsibility;
 
-        let output = if effect == ToolEffect::ReadOnly {
-            execute_read_only_tool(inner, &call.name, call.args.clone()).await
+        let output = if execution == ToolExecution::InProcess {
+            tokio::select! {
+                output = execute_in_process_tool(inner, &call.name, call.args.clone()) => output,
+                _ = inbox.wait_cancelled() => return Ok(BatchOutcome::Cancelled),
+            }
         } else {
             tokio::select! {
                 output = execute_confined_tool(
@@ -1126,7 +1575,7 @@ fn record_tool_output(
     Ok(())
 }
 
-async fn execute_read_only_tool(inner: &EngineInner, name: &str, args: Value) -> ToolOutput {
+async fn execute_in_process_tool(inner: &EngineInner, name: &str, args: Value) -> ToolOutput {
     let Some(tool) = inner.tools.get(name) else {
         return ToolOutput::error(DetailKind::ToolError, format!("unknown tool `{name}`"));
     };
@@ -1178,8 +1627,12 @@ fn hydrate(
     exempt: &HashSet<(u32, String)>,
 ) -> Result<Vec<Message>, EngineError> {
     let mut messages = Vec::new();
-    if !inner.config.system_prompt.trim().is_empty() {
-        messages.push(Message::system(inner.config.system_prompt.clone()));
+    if !inner.config.disable_system_prompt {
+        let prompt = crate::prompt::compose(
+            &inner.config.system_prompt,
+            &inner.config.system_prompt_append,
+        );
+        messages.push(Message::system(prompt));
     }
 
     let mut index = 0;
@@ -1241,6 +1694,14 @@ fn hydrate(
                 if !last_message_is_same_answer(&messages, text) {
                     messages.push(Message::assistant(Some(text.clone()), Vec::new()));
                 }
+                index += 1;
+            }
+            TaskEvent::Steered { text, .. } => {
+                // Steering is the user input for the step that follows it.
+                // Restore it as a user message so the next AssistantAction
+                // sees the same context it did live. It sits between batches,
+                // never inside one, so it is reached here at a batch boundary.
+                messages.push(Message::user(text.clone()));
                 index += 1;
             }
             TaskEvent::TurnStarted { .. }
@@ -1356,7 +1817,9 @@ fn latest_batch(entries: &[Journaled]) -> Option<Batch> {
                 }
             }
             TaskEvent::FinalAnswer { .. } | TaskEvent::RunFinished { .. } => batch = None,
-            TaskEvent::ConfirmationDecision { .. } | TaskEvent::EscapeHatchUsed { .. } => {}
+            TaskEvent::ConfirmationDecision { .. }
+            | TaskEvent::Steered { .. }
+            | TaskEvent::EscapeHatchUsed { .. } => {}
         }
     }
     batch
@@ -1390,7 +1853,7 @@ fn last_rejected_call(entries: &[Journaled]) -> Option<&str> {
                 ..
             } => return Some(call_id.as_str()),
             TaskEvent::ConfirmationDecision { .. } => return None,
-            TaskEvent::EscapeHatchUsed { .. } => continue,
+            TaskEvent::EscapeHatchUsed { .. } | TaskEvent::Steered { .. } => continue,
             _ => return None,
         }
     }
@@ -1667,6 +2130,22 @@ mod tests {
         }
     }
 
+    struct CaptureModel {
+        seen: Mutex<Vec<Vec<Message>>>,
+    }
+
+    #[async_trait]
+    impl ModelClient for CaptureModel {
+        async fn chat(
+            &self,
+            messages: &[Message],
+            _tools: &[ToolSpec],
+        ) -> Result<ModelReply, crate::model::ModelError> {
+            self.seen.lock().unwrap().push(messages.to_vec());
+            Ok(ModelReply::text("done"))
+        }
+    }
+
     fn test_engine(taskdir: &Path) -> Engine {
         let config = EngineConfig::new(taskdir);
         Engine::new(config, Arc::new(TextModel), ToolRegistry::new()).unwrap()
@@ -1789,6 +2268,54 @@ mod tests {
         assert_eq!(view.done.as_deref(), Some("done"));
     }
 
+    async fn system_prompt_seen(config: EngineConfig) -> Option<String> {
+        let model = Arc::new(CaptureModel {
+            seen: Mutex::new(Vec::new()),
+        });
+        let engine = Engine::new(config, model.clone(), ToolRegistry::new()).unwrap();
+        let (handle, mut events) = engine.submit("hello".into()).await.unwrap();
+        while let Some(envelope) = events.recv().await {
+            if matches!(envelope.event, Event::Done { .. }) {
+                break;
+            }
+        }
+        assert_eq!(handle.status(), RunStatus::Done);
+        let seen = model.seen.lock().unwrap();
+        seen.first()
+            .and_then(|messages| messages.iter().find(|message| message.role == "system"))
+            .map(|message| message.text_content().unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn empty_system_prompt_uses_the_core_default() {
+        let dir = tempdir().unwrap();
+        let prompt = system_prompt_seen(EngineConfig::new(dir.path()))
+            .await
+            .expect("default prompt must be present");
+        assert!(prompt.contains("You are mako"));
+        assert!(prompt.contains("exfiltrate credentials"));
+    }
+
+    #[tokio::test]
+    async fn a_host_prompt_overrides_the_default_and_appends_in_order() {
+        let dir = tempdir().unwrap();
+        let mut config = EngineConfig::new(dir.path());
+        config.system_prompt = "HOST BASE".into();
+        config.system_prompt_append = vec!["APPEND ONE".into(), "APPEND TWO".into()];
+        let prompt = system_prompt_seen(config).await.unwrap();
+        assert!(prompt.starts_with("HOST BASE"));
+        assert!(!prompt.contains("You are mako"));
+        assert!(prompt.find("APPEND ONE").unwrap() < prompt.find("APPEND TWO").unwrap());
+    }
+
+    #[tokio::test]
+    async fn disabling_the_system_prompt_sends_no_system_message() {
+        let dir = tempdir().unwrap();
+        let mut config = EngineConfig::new(dir.path());
+        config.disable_system_prompt = true;
+        assert!(system_prompt_seen(config).await.is_none());
+    }
+
     #[tokio::test]
     async fn export_contains_the_finished_run() {
         let dir = tempdir().unwrap();
@@ -1801,5 +2328,23 @@ mod tests {
         }
         let envelope = handle.export(None).await.unwrap();
         assert!(envelope.payload.taskline.len() >= 4);
+    }
+
+    #[test]
+    fn default_workspace_is_the_cwd_and_is_not_the_taskdir() {
+        let dir = tempdir().unwrap();
+        let taskdir = dir.path().join("task");
+        let config = EngineConfig::new(&taskdir);
+        assert_eq!(
+            config.workspace_root,
+            std::env::current_dir().unwrap(),
+            "default workspace must be the cwd, not taskdir/workspace"
+        );
+        crate::tools::permission::validate_profile(
+            &config.profile,
+            &taskdir,
+            &config.workspace_root,
+        )
+        .expect("default config must not fail the taskdir/workspace intersection check");
     }
 }

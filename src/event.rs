@@ -21,6 +21,21 @@ pub enum Event {
     Text {
         text: String,
     },
+    /// An incremental slice of the current turn's assistant text. Deltas are a
+    /// runtime rendering signal only: they are never written to the journal
+    /// (the journal records the final `Text`/`FinalAnswer`), and a run that is
+    /// replayed never re-emits them. The host accumulates deltas to render the
+    /// answer as it streams. Only assistant text is streamed this way; tool
+    /// call arguments are not emitted as deltas.
+    TextDelta {
+        text: String,
+    },
+    /// Signals that any text deltas already shown for the current turn must be
+    /// discarded. Emitted before the engine falls back from a failed stream to
+    /// a non-streaming retry: the retried whole answer may differ from what was
+    /// streamed (model output is non-deterministic), so the host clears its
+    /// streamed preview and re-renders from the subsequent `Text`.
+    StreamReset,
     ActionRequest {
         call_id: String,
         tool: String,

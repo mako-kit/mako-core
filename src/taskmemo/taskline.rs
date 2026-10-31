@@ -51,6 +51,15 @@ pub enum TaskEvent {
         call_id: String,
         decision: Decision,
     },
+    /// A user message injected into the running run (steering). It is the
+    /// user input for the step identified by `turn_id`, recorded between two
+    /// batches so replay restores it as that step's user message. See v6
+    /// design §3. Like `EscapeHatchUsed` it carries no DetailRef and is a
+    /// transparent marker to the batch-folding consumers.
+    Steered {
+        turn_id: u32,
+        text: String,
+    },
     EscapeHatchUsed {
         turn_id: u32,
         call_id: String,
@@ -140,7 +149,9 @@ impl TaskView {
                         call_names.insert(call.call_id.clone(), call.name.clone());
                     }
                 }
-                TaskEvent::ConfirmationDecision { .. } | TaskEvent::EscapeHatchUsed { .. } => {}
+                TaskEvent::ConfirmationDecision { .. }
+                | TaskEvent::Steered { .. }
+                | TaskEvent::EscapeHatchUsed { .. } => {}
                 TaskEvent::ToolResulted {
                     turn_id,
                     call_id,

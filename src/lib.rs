@@ -4,13 +4,22 @@
 //! `docs/spec/v3-c-abi` for the binding contract.
 
 pub mod cabi;
+pub mod capability;
 pub mod engine;
 pub mod event;
 pub mod model;
+pub mod prompt;
 pub mod taskmemo;
 pub mod tools;
 
-pub use engine::{Engine, EngineConfig, EngineError, EventStream, RunHandle, MAX_INLINE_BYTES};
+pub use capability::{
+    assemble, assemble_with, AssembledCapabilities, CapabilityError, CapabilitySpec, McpConnector,
+    McpServerSpec, StdioConnector, DEFAULT_MCP_TIMEOUT,
+};
+pub use engine::{
+    Engine, EngineConfig, EngineError, EventStream, QueuedInput, RunHandle, SteerOutcome,
+    MAX_INLINE_BYTES,
+};
 pub use event::{Decision, Event, EventEnvelope, RunStatus};
 pub use model::{openai::OpenAiClient, Message, ModelClient, ModelError, ModelReply};
 pub use taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
@@ -28,5 +37,5 @@ pub use tools::common::read_file::ReadFileTool;
 pub use tools::common::write_file::WriteFileTool;
 pub use tools::{
     default_profile, default_registry, validate_profile, ApprovalMode, HostSandbox, Profile, Tool,
-    ToolConfig, ToolEffect, ToolError, ToolOutput, ToolRegistry, ToolSpec,
+    ToolConfig, ToolEffect, ToolError, ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
 };

@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
@@ -13,11 +14,15 @@ use tokio::runtime::{Builder, Runtime};
 use super::errors::*;
 use super::funcs::*;
 use super::handles::{MakoEngine, MakoRun};
-use crate::model::{Message, ModelClient, ModelError, ModelReply, ToolCall};
+use crate::capability::mcp::{McpConnection, McpTransport};
+use crate::capability::{McpConnector, McpError, McpServerSpec};
+use crate::model::{ContentBlock, Message, ModelClient, ModelError, ModelReply, ToolCall};
 use crate::taskmemo::detailbook::{DetailBook, DetailKind, FsDetailBook};
 use crate::taskmemo::taskline::{FsTaskLine, TaskEvent, TaskLine};
 use crate::taskmemo::ImageSource;
-use crate::{Engine, EngineConfig, Tool, ToolEffect, ToolOutput, ToolRegistry, ToolSpec};
+use crate::{
+    Engine, EngineConfig, Tool, ToolEffect, ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
+};
 
 static TEST_API_KEY: Once = Once::new();
 
@@ -38,6 +43,8 @@ fn cabi_engine(
     Box::new(MakoEngine {
         engine,
         rt: runtime(),
+        image_support: false,
+        _connections: Vec::new(),
     })
 }
 
@@ -63,6 +70,58 @@ impl ModelClient for ScriptModel {
         _tools: &[ToolSpec],
     ) -> Result<ModelReply, ModelError> {
         self.seen.lock().unwrap().push(messages.to_vec());
+        Ok(self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| ModelReply::text("done")))
+    }
+}
+
+struct GatedModel {
+    replies: Mutex<VecDeque<ModelReply>>,
+    calls: AtomicUsize,
+    started: AtomicBool,
+    release: AtomicBool,
+}
+
+impl GatedModel {
+    fn new(replies: Vec<ModelReply>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into()),
+            calls: AtomicUsize::new(0),
+            started: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        })
+    }
+
+    fn wait_started(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.started.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "model call did not start");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn release(&self) {
+        self.release.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ModelClient for GatedModel {
+    async fn chat(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSpec],
+    ) -> Result<ModelReply, ModelError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.started.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
         Ok(self
             .replies
             .lock()
@@ -134,6 +193,46 @@ impl Tool for ConfirmTool {
             DetailKind::Generic,
             b"confirmed".to_vec(),
             "confirmed",
+        ))
+    }
+}
+
+struct EchoTool {
+    spec: ToolSpec,
+}
+
+impl EchoTool {
+    fn new() -> Self {
+        Self {
+            spec: ToolSpec {
+                name: "echo".into(),
+                description: "echo test tool".into(),
+                parameters: json!({"type": "object"}),
+                idempotent: true,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for EchoTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    fn execution(&self) -> ToolExecution {
+        ToolExecution::InProcess
+    }
+
+    async fn execute(&self, _args: Value) -> Result<ToolOutput, crate::ToolError> {
+        Ok(ToolOutput::success(
+            DetailKind::FileRead,
+            b"echoed".to_vec(),
+            "echoed",
         ))
     }
 }
@@ -431,6 +530,8 @@ fn decide_confirmation(decision_code: i32, expected_calls: usize) {
         let engine = Box::into_raw(Box::new(MakoEngine {
             engine: Engine::new(config, model, tools).unwrap(),
             rt: runtime(),
+            image_support: false,
+            _connections: Vec::new(),
         }));
         let mut run = ptr::null_mut();
         assert_eq!(
@@ -675,6 +776,8 @@ fn config_exposes_only_the_documented_engine_and_model_fields() {
         "taskdir": temp.path().join("task").to_string_lossy(),
         "workspace_root": temp.path().join("workspace").to_string_lossy(),
         "system_prompt": "system",
+        "system_prompt_append": ["append"],
+        "disable_system_prompt": false,
         "max_turns": 3,
         "model_timeout_ms": 1000,
         "tool_timeout_ms": 1000,
@@ -703,4 +806,571 @@ fn config_exposes_only_the_documented_engine_and_model_fields() {
     assert_eq!(mako_task_status(engine), MAKO_STATUS_IDLE);
     assert!(!raw.contains("api_key"));
     mako_engine_destroy(engine);
+}
+
+fn read_queue_snapshot(engine: *mut MakoEngine) -> Value {
+    let mut len = 0usize;
+    assert_eq!(
+        mako_queue_snapshot(engine, ptr::null_mut(), 0, &mut len),
+        MAKO_ERR_BUFFER_TOO_SMALL
+    );
+    let mut bytes = vec![0u8; len];
+    assert_eq!(
+        mako_queue_snapshot(engine, bytes.as_mut_ptr(), bytes.len(), &mut len),
+        MAKO_OK
+    );
+    bytes.truncate(len);
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn queue_entries_are_visible_cancellable_and_not_a_run_until_drained() {
+    let temp = TempDir::new().unwrap();
+    let model = GatedModel::new(vec![ModelReply::text("first")]);
+    let engine = Box::into_raw(cabi_engine(
+        &temp.path().join("task"),
+        model.clone(),
+        ToolRegistry::new(),
+    ));
+
+    let mut run = ptr::null_mut();
+    assert_eq!(mako_submit(engine, b"start".as_ptr(), 5, &mut run), MAKO_OK);
+    model.wait_started();
+
+    let mut next = 1usize as *mut MakoRun;
+    assert_eq!(mako_next_run(engine, &mut next), MAKO_POLL_EMPTY);
+    assert!(next.is_null());
+
+    let mut second_id = 0u64;
+    assert_eq!(
+        mako_enqueue(engine, b"second".as_ptr(), b"second".len(), &mut second_id),
+        MAKO_OK
+    );
+    let mut third_id = 0u64;
+    assert_eq!(
+        mako_enqueue(engine, b"third".as_ptr(), 5, &mut third_id),
+        MAKO_OK
+    );
+    assert_eq!(
+        read_queue_snapshot(engine),
+        json!([
+            {"id": second_id, "goal": "second"},
+            {"id": third_id, "goal": "third"}
+        ])
+    );
+
+    let mut removed = 0i32;
+    assert_eq!(mako_cancel_queued(engine, third_id, &mut removed), MAKO_OK);
+    assert_eq!(removed, 1);
+    assert_eq!(mako_cancel_queued(engine, third_id, &mut removed), MAKO_OK);
+    assert_eq!(removed, 0);
+    assert_eq!(
+        read_queue_snapshot(engine),
+        json!([{"id": second_id, "goal": "second"}])
+    );
+
+    // Queued items are not runs: nothing is auto-started while the current
+    // run is still in flight.
+    let mut next = 1usize as *mut MakoRun;
+    assert_eq!(mako_next_run(engine, &mut next), MAKO_POLL_EMPTY);
+    assert!(next.is_null());
+
+    // Cancel the remaining item too, so releasing the run starts nothing.
+    assert_eq!(mako_cancel_queued(engine, second_id, &mut removed), MAKO_OK);
+    assert_eq!(removed, 1);
+    assert!(read_queue_snapshot(engine).as_array().unwrap().is_empty());
+
+    assert_eq!(
+        mako_enqueue(engine, b"   ".as_ptr(), 3, &mut second_id),
+        MAKO_ERR_INVALID_ARG
+    );
+
+    model.release();
+    let events = drain_until_closed(run);
+    assert_eq!(events.last().unwrap()["event"]["answer"], "first");
+    mako_run_destroy(run);
+    mako_engine_destroy(engine);
+}
+
+#[test]
+fn enqueue_without_task_history_is_rejected() {
+    let temp = TempDir::new().unwrap();
+    let engine = Box::into_raw(cabi_engine(
+        &temp.path().join("task"),
+        ScriptModel::new(Vec::new()),
+        ToolRegistry::new(),
+    ));
+    let mut id = 0u64;
+    assert_eq!(
+        mako_enqueue(engine, b"later".as_ptr(), 5, &mut id),
+        MAKO_ERR_STATE_MISUSE
+    );
+    assert!(read_queue_snapshot(engine).as_array().unwrap().is_empty());
+    mako_engine_destroy(engine);
+}
+
+#[test]
+fn enqueued_input_auto_starts_and_is_returned_by_next_run() {
+    let temp = TempDir::new().unwrap();
+    let model = GatedModel::new(vec![ModelReply::text("first"), ModelReply::text("second")]);
+    let engine = Box::into_raw(cabi_engine(
+        &temp.path().join("task"),
+        model.clone(),
+        ToolRegistry::new(),
+    ));
+
+    let mut run = ptr::null_mut();
+    assert_eq!(mako_submit(engine, b"start".as_ptr(), 5, &mut run), MAKO_OK);
+    model.wait_started();
+    let mut queued_id = 0u64;
+    assert_eq!(
+        mako_enqueue(engine, b"next".as_ptr(), 4, &mut queued_id),
+        MAKO_OK
+    );
+    assert_eq!(
+        read_queue_snapshot(engine),
+        json!([{"id": queued_id, "goal": "next"}])
+    );
+
+    model.release();
+    let events = drain_until_closed(run);
+    assert_eq!(events.last().unwrap()["event"]["answer"], "first");
+    mako_run_destroy(run);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut next = ptr::null_mut();
+    loop {
+        let code = mako_next_run(engine, &mut next);
+        if code == MAKO_POLL_OK {
+            break;
+        }
+        assert_eq!(code, MAKO_POLL_EMPTY);
+        assert!(Instant::now() < deadline, "queued run was not auto-started");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!next.is_null());
+    let events = drain_until_closed(next);
+    assert_eq!(events.last().unwrap()["event"]["answer"], "second");
+    mako_run_destroy(next);
+    assert!(read_queue_snapshot(engine).as_array().unwrap().is_empty());
+    mako_engine_destroy(engine);
+}
+
+#[test]
+fn steer_injects_into_the_live_run_and_downgrades_after_terminal() {
+    let temp = TempDir::new().unwrap();
+    let model = GatedModel::new(vec![
+        ModelReply::calls(vec![ToolCall::new("c1", "echo", json!({}))]),
+        ModelReply::text("guided"),
+    ]);
+    let mut tools = ToolRegistry::new();
+    tools.register(EchoTool::new()).unwrap();
+    let engine = Box::into_raw(cabi_engine(&temp.path().join("task"), model.clone(), tools));
+
+    let mut run = ptr::null_mut();
+    assert_eq!(mako_submit(engine, b"start".as_ptr(), 5, &mut run), MAKO_OK);
+    model.wait_started();
+
+    let mut queued_id = 0u64;
+    assert_eq!(
+        mako_steer(run, b"focus".as_ptr(), 5, &mut queued_id),
+        MAKO_OK
+    );
+    assert_eq!(queued_id, u64::MAX);
+    model.release();
+    let events = drain_until_closed(run);
+    assert_eq!(events.last().unwrap()["event"]["answer"], "guided");
+
+    assert_eq!(
+        mako_steer(run, b"late".as_ptr(), 4, &mut queued_id),
+        MAKO_OK
+    );
+    assert_ne!(queued_id, u64::MAX);
+    // The engine is idle, so the downgraded item is drained immediately into a
+    // follow-up run instead of sitting in the queue forever.
+    assert!(read_queue_snapshot(engine).as_array().unwrap().is_empty());
+
+    mako_run_destroy(run);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut next = ptr::null_mut();
+    loop {
+        let code = mako_next_run(engine, &mut next);
+        if code == MAKO_POLL_OK {
+            break;
+        }
+        assert_eq!(code, MAKO_POLL_EMPTY);
+        assert!(
+            Instant::now() < deadline,
+            "late steer was not drained into a run"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!next.is_null());
+    let events = drain_until_closed(next);
+    assert_eq!(events.last().unwrap()["event"]["answer"], "done");
+    mako_run_destroy(next);
+    mako_engine_destroy(engine);
+}
+
+fn image_frame(records: &[(u8, &str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    for (kind, mime, data) in records {
+        out.push(*kind);
+        out.extend_from_slice(&(mime.len() as u16).to_le_bytes());
+        out.extend_from_slice(mime.as_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+#[test]
+fn submit_input_stores_inline_and_host_path_images_as_blobs() {
+    set_test_api_key();
+    let temp = TempDir::new().unwrap();
+    let taskdir = temp.path().join("task");
+    let external = TempDir::new().unwrap();
+    let image_path = external.path().join("outside.png");
+    std::fs::write(&image_path, b"path-image-bytes").unwrap();
+
+    let model = ScriptModel::new(vec![ModelReply::text("saw images")]);
+    let mut boxed = cabi_engine(&taskdir, model.clone(), ToolRegistry::new());
+    boxed.image_support = true;
+    let engine = Box::into_raw(boxed);
+
+    let inline = base64::engine::general_purpose::STANDARD.encode(b"inline-image-bytes");
+    let frame = image_frame(&[
+        (1, "image/png", inline.as_bytes()),
+        (0, "", image_path.to_str().unwrap().as_bytes()),
+    ]);
+    let mut run = ptr::null_mut();
+    assert_eq!(
+        mako_submit_input(
+            engine,
+            b"look".as_ptr(),
+            4,
+            frame.as_ptr(),
+            frame.len(),
+            &mut run
+        ),
+        MAKO_OK
+    );
+    let events = drain_until_closed(run);
+    assert_eq!(events.last().unwrap()["event"]["answer"], "saw images");
+    mako_run_destroy(run);
+
+    let entries = FsTaskLine::new(&taskdir).unwrap().replay().unwrap();
+    let images = entries
+        .iter()
+        .find_map(|entry| match &entry.event {
+            TaskEvent::RunStarted { images, .. } => Some(images),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(images.len(), 2);
+    let journal_json = serde_json::to_string(&entries).unwrap();
+    assert!(!journal_json.contains(&inline));
+    assert!(!journal_json.contains("path-image-bytes"));
+    assert!(!journal_json.contains("Inline"));
+
+    let book = FsDetailBook::new(&taskdir).unwrap();
+    let mut blobs = Vec::new();
+    for image in images {
+        match image {
+            ImageSource::Blob { mime, detail } => {
+                assert_eq!(mime, "image/png");
+                blobs.push(book.get(&detail.key).unwrap());
+            }
+            other => panic!("expected a Blob in the journal, got {other:?}"),
+        }
+    }
+    blobs.sort();
+    assert_eq!(
+        blobs,
+        vec![b"inline-image-bytes".to_vec(), b"path-image-bytes".to_vec()]
+    );
+
+    let seen = model.seen.lock().unwrap();
+    let user = seen[0]
+        .iter()
+        .find(|message| message.role == "user")
+        .unwrap();
+    assert_eq!(user.text_content().as_deref(), Some("look"));
+    assert!(matches!(
+        &user.content[1],
+        ContentBlock::Image(ImageSource::Url(url))
+            if url == &format!("data:image/png;base64,{inline}")
+    ));
+    assert!(matches!(
+        &user.content[2],
+        ContentBlock::Image(ImageSource::Url(url))
+            if url == &format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(b"path-image-bytes")
+            )
+    ));
+    mako_engine_destroy(engine);
+}
+
+#[test]
+fn image_input_is_rejected_at_the_entry_point() {
+    set_test_api_key();
+    let temp = TempDir::new().unwrap();
+    let frame = image_frame(&[(1, "image/png", b"aGVsbG8=")]);
+
+    let disabled = Box::into_raw(cabi_engine(
+        &temp.path().join("disabled"),
+        ScriptModel::new(Vec::new()),
+        ToolRegistry::new(),
+    ));
+    let mut run = ptr::null_mut();
+    assert_eq!(
+        mako_submit_input(
+            disabled,
+            b"look".as_ptr(),
+            4,
+            frame.as_ptr(),
+            frame.len(),
+            &mut run
+        ),
+        MAKO_ERR_INVALID_ARG
+    );
+    assert!(run.is_null());
+    assert!(read_last_error().contains("image_support"));
+    mako_engine_destroy(disabled);
+
+    let mut enabled = cabi_engine(
+        &temp.path().join("enabled"),
+        ScriptModel::new(Vec::new()),
+        ToolRegistry::new(),
+    );
+    enabled.image_support = true;
+    let enabled = Box::into_raw(enabled);
+    let malformed = [1u8, 0, 0];
+    assert_eq!(
+        mako_submit_input(
+            enabled,
+            b"look".as_ptr(),
+            4,
+            malformed.as_ptr(),
+            malformed.len(),
+            &mut run
+        ),
+        MAKO_ERR_INVALID_ARG
+    );
+    assert!(run.is_null());
+    assert!(read_last_error().contains("truncated"));
+    mako_engine_destroy(enabled);
+}
+
+#[test]
+fn oversized_image_is_rejected_before_the_journal() {
+    set_test_api_key();
+    let temp = TempDir::new().unwrap();
+    let image_path = temp.path().join("huge.png");
+    std::fs::write(
+        &image_path,
+        vec![0u8; super::images::MAX_IMAGE_BYTES_SINGLE + 1],
+    )
+    .unwrap();
+    let frame = image_frame(&[(0, "", image_path.to_str().unwrap().as_bytes())]);
+
+    let mut engine = cabi_engine(
+        &temp.path().join("task"),
+        ScriptModel::new(Vec::new()),
+        ToolRegistry::new(),
+    );
+    engine.image_support = true;
+    let engine = Box::into_raw(engine);
+    let mut run = ptr::null_mut();
+    assert_eq!(
+        mako_submit_input(
+            engine,
+            b"look".as_ptr(),
+            4,
+            frame.as_ptr(),
+            frame.len(),
+            &mut run
+        ),
+        MAKO_ERR_INVALID_ARG
+    );
+    assert!(run.is_null());
+    assert!(read_last_error().contains("too large"));
+    mako_engine_destroy(engine);
+}
+
+#[test]
+fn continue_task_input_reuses_the_same_taskmemo() {
+    set_test_api_key();
+    let temp = TempDir::new().unwrap();
+    let taskdir = temp.path().join("task");
+    let model = ScriptModel::new(vec![ModelReply::text("first"), ModelReply::text("second")]);
+    let mut engine = cabi_engine(&taskdir, model, ToolRegistry::new());
+    engine.image_support = true;
+    let engine = Box::into_raw(engine);
+
+    let mut run = ptr::null_mut();
+    assert_eq!(mako_submit(engine, b"first".as_ptr(), 5, &mut run), MAKO_OK);
+    drain_until_closed(run);
+    mako_run_destroy(run);
+
+    let frame = image_frame(&[(1, "image/jpeg", b"d29ybGQ=")]);
+    assert_eq!(
+        mako_continue_task_input(
+            engine,
+            b"second".as_ptr(),
+            6,
+            frame.as_ptr(),
+            frame.len(),
+            &mut run
+        ),
+        MAKO_OK
+    );
+    let events = drain_until_closed(run);
+    assert_eq!(events.last().unwrap()["event"]["answer"], "second");
+    mako_run_destroy(run);
+
+    let entries = FsTaskLine::new(&taskdir).unwrap().replay().unwrap();
+    let runs: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            TaskEvent::RunStarted { goal, images, .. } => Some((goal, images)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].0, "first");
+    assert!(runs[0].1.is_empty());
+    assert_eq!(runs[1].0, "second");
+    assert_eq!(runs[1].1.len(), 1);
+    assert!(matches!(runs[1].1[0], ImageSource::Blob { .. }));
+    mako_engine_destroy(engine);
+}
+
+struct FakeCapabilityTransport;
+
+#[async_trait]
+impl McpTransport for FakeCapabilityTransport {
+    async fn request(&self, method: &str, _params: Value) -> Result<Value, McpError> {
+        match method {
+            "initialize" => Ok(json!({})),
+            "tools/list" => Ok(json!({
+                "tools": [{
+                    "name": "echo",
+                    "description": "echo back the input",
+                    "inputSchema": {"type": "object"}
+                }]
+            })),
+            "tools/call" => Ok(json!({
+                "content": [{"type": "text", "text": "mcp-result"}]
+            })),
+            other => Err(McpError::Protocol(format!("unexpected method `{other}`"))),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecordingConnector {
+    seen_env: Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl McpConnector for RecordingConnector {
+    async fn connect(
+        &self,
+        server: &str,
+        spec: &McpServerSpec,
+    ) -> Result<Arc<McpConnection>, McpError> {
+        *self.seen_env.lock().unwrap() = spec.env.clone();
+        Ok(Arc::new(
+            McpConnection::connect(server, Arc::new(FakeCapabilityTransport)).await?,
+        ))
+    }
+}
+
+#[test]
+fn config_json_assembles_mcp_and_skill_without_secrets() {
+    set_test_api_key();
+    let dir = tempfile::tempdir().unwrap();
+    let taskdir = dir.path().join("task");
+    let workspace = dir.path().join("workspace");
+    let skill_dir = dir.path().join("skill");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("skill.json"),
+        json!({
+            "name": "mcp-only",
+            "instructions": "SKILL-INSTRUCTIONS",
+            "allowed_tools": ["mcp__demo__echo"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let config_json = json!({
+        "taskdir": taskdir.to_string_lossy(),
+        "workspace_root": workspace.to_string_lossy(),
+        "mcp_servers": [{
+            "name": "demo",
+            "command": "fake-server",
+            "env": ["MAKO_TEST_MCP_TOKEN"]
+        }],
+        "skill_dir": skill_dir.to_string_lossy()
+    })
+    .to_string();
+    assert!(!config_json.contains("secret-token-value"));
+    std::env::set_var("MAKO_TEST_MCP_TOKEN", "secret-token-value");
+
+    let connector = RecordingConnector::default();
+    let parts = build_engine_parts(&config_json, &runtime(), &connector).unwrap();
+    std::env::remove_var("MAKO_TEST_MCP_TOKEN");
+
+    assert!(parts.registry.contains("mcp__demo__echo"));
+    assert!(
+        !parts.registry.contains("read_file"),
+        "a Skill whitelist must remove every tool it does not name"
+    );
+    assert!(parts
+        .engine_config
+        .system_prompt
+        .contains("SKILL-INSTRUCTIONS"));
+    assert_eq!(parts.connections.len(), 1);
+    assert_eq!(
+        connector.seen_env.lock().unwrap().as_slice(),
+        [(
+            "MAKO_TEST_MCP_TOKEN".to_owned(),
+            "secret-token-value".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn config_json_rejects_a_missing_mcp_env_variable() {
+    set_test_api_key();
+    let dir = tempfile::tempdir().unwrap();
+    std::env::remove_var("MAKO_TEST_MCP_MISSING_TOKEN");
+    let config_json = json!({
+        "taskdir": dir.path().join("task").to_string_lossy(),
+        "workspace_root": dir.path().join("workspace").to_string_lossy(),
+        "mcp_servers": [{
+            "name": "demo",
+            "command": "fake-server",
+            "env": ["MAKO_TEST_MCP_MISSING_TOKEN"]
+        }]
+    })
+    .to_string();
+
+    let connector = RecordingConnector::default();
+    let err = match build_engine_parts(&config_json, &runtime(), &connector) {
+        Ok(_) => panic!("a missing MCP env variable must fail assembly"),
+        Err(err) => err,
+    };
+    let debug = format!("{err:?}");
+    assert!(
+        debug.contains("MAKO_TEST_MCP_MISSING_TOKEN"),
+        "error must name the missing variable: {debug}"
+    );
 }

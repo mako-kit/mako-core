@@ -9,7 +9,14 @@ extern "C" {
 #endif
 
 /*
- * mako-core v3 C ABI
+ * mako-core v8 C ABI
+ *
+ * ABI compatibility: every v3 function keeps its exact signature. v6 only adds
+ * new functions (mako_steer / mako_enqueue / mako_cancel_queued /
+ * mako_queue_snapshot / mako_next_run) and a new Event variant ("text_delta",
+ * "stream_reset") that flows through the unchanged mako_poll_event.
+ * v8 adds mako_submit_input / mako_continue_task_input for image input; the
+ * v3 text entry points above are unchanged.
  *
  * Threading and ownership:
  * - All calls using the same MakoEngine or MakoRun handle, and the matching
@@ -74,7 +81,9 @@ enum MakoDecisionCode {
  * {
  *   "taskdir": "/absolute/or/host/path",          // required
  *   "workspace_root": "/path",                    // optional
- *   "system_prompt": "text",                      // optional
+ *   "system_prompt": "text",                      // optional; empty -> core default
+ *   "system_prompt_append": ["text"],             // optional; appended after base
+ *   "disable_system_prompt": false,               // optional; true omits system message
  *   "max_turns": 20,                              // optional
  *   "model_timeout_ms": 120000,                   // optional, > 0
  *   "tool_timeout_ms": 30000,                     // optional, > 0
@@ -94,8 +103,22 @@ enum MakoDecisionCode {
  *   "http_allow_ips": ["203.0.113.0/24"],           // optional IP/CIDR allowlist
  *   "escape_hatch_tools": ["shell"],               // optional; always asks, skips OS sandbox
  *   "worker_path": "/path/to/mako-worker",         // optional; default searches host dir
- *   "host_sandbox": "none"                         // none | delegated | full_responsibility
+ *   "host_sandbox": "none",                        // none | delegated | full_responsibility
+ *   "mcp_servers": [{                              // optional external MCP servers
+ *     "name": "git",
+ *     "command": "npx",
+ *     "args": ["-y", "@modelcontextprotocol/server-git"],
+ *     "env": ["GITHUB_TOKEN"],                     // variable NAMES only; values
+ *                                                  // are read from the host env
+ *     "effect": "network",                         // optional; default network
+ *     "timeout_ms": 30000                          // optional, > 0
+ *   }],
+ *   "skill_dir": "/path/to/skill"                  // optional; dir with skill.json
  * }
+ *
+ * MCP servers run as host-declared external processes, not confined workers.
+ * Their env is the complete extra environment; secret values MUST come from
+ * the host environment and MUST NOT be written into config_json.
  *
  * On failure, returns a negative code and writes NULL to *out_engine. On
  * success, writes an opaque handle to *out_engine.
@@ -139,6 +162,48 @@ int32_t mako_continue_task(MakoEngine *engine,
                            MakoRun **out_run);
 
 /*
+ * v8: Start the first run with a goal plus zero or more images.
+ *
+ * `images` is a little-endian, length-prefixed binary frame. It is not JSON,
+ * so large base64 payloads never pass through config_json:
+ *
+ *   u32 count
+ *   repeat count {
+ *     u8  kind          // 0 = path, 1 = inline base64
+ *     u16 mime_len
+ *     u8[mime_len] mime // UTF-8; may be empty for kind=0 (inferred from ext)
+ *     u32 data_len
+ *     u8[data_len] data // kind=0: UTF-8 path; kind=1: standard base64 bytes
+ *   }
+ *
+ * Limits: at most 16 images, 8 MiB per decoded image, 32 MiB decoded total.
+ * `config.image_support` must be true whenever count > 0; otherwise the call
+ * fails at this entry point before anything is journaled.
+ *
+ * Host-provided image paths are read directly by the C ABI layer. They are
+ * user input, not agent read_file calls, so they deliberately do not pass the
+ * v4 read_paths / cred_denylist checks; the host is responsible for what it
+ * hands to the agent.
+ */
+int32_t mako_submit_input(MakoEngine *engine,
+                          const uint8_t *goal,
+                          size_t goal_len,
+                          const uint8_t *images,
+                          size_t images_len,
+                          MakoRun **out_run);
+
+/*
+ * v8: Continue the task with a goal plus images, using the same framing and
+ * limits as mako_submit_input. Reuses the existing TaskMemo.
+ */
+int32_t mako_continue_task_input(MakoEngine *engine,
+                                 const uint8_t *goal,
+                                 size_t goal_len,
+                                 const uint8_t *images,
+                                 size_t images_len,
+                                 MakoRun **out_run);
+
+/*
  * Resume the single unfinished run in the task journal. This function takes no
  * goal. On failure, writes NULL to *out_run.
  */
@@ -178,6 +243,70 @@ int32_t mako_decide(MakoRun *run,
 
 /* Request cancellation. This only sends the signal; continue polling events. */
 int32_t mako_cancel(MakoRun *run);
+
+/*
+ * v6: Inject a steering message (UTF-8, non-empty) into the running run. It is
+ * folded into the next advancement step and journaled as that step's user
+ * input.
+ *
+ * Terminal race: if the run has already finished, the message is not lost —
+ * it is downgraded into an input-queue item (equivalent to enqueueing the next
+ * run). On success *out_queued_id receives MAKO_STEER_INJECTED when the message
+ * reached the live run, or the queue item id when it was downgraded. Attaches
+ * to the run handle.
+ */
+#define MAKO_STEER_INJECTED UINT64_MAX
+
+int32_t mako_steer(MakoRun *run,
+                   const uint8_t *text,
+                   size_t text_len,
+                   uint64_t *out_queued_id);
+
+/*
+ * v6: Enqueue a host input (UTF-8, non-empty goal) while a run may be in
+ * flight. The input is not executed now; it joins a per-task FIFO and runs
+ * (via continue semantics) once the current run reaches a terminal state.
+ * *out_id receives the queue item id for use with mako_cancel_queued.
+ * If no run is in flight, the queued input is drained immediately as a
+ * follow-up run (with no task history at all, the call fails instead of
+ * leaving the item pending forever).
+ *
+ * The queue is in-memory and volatile: queued items are never journaled and do
+ * not survive a restart. Attaches to the engine handle.
+ */
+int32_t mako_enqueue(MakoEngine *engine,
+                     const uint8_t *goal,
+                     size_t goal_len,
+                     uint64_t *out_id);
+
+/*
+ * v6: Remove a not-yet-executed queued input by id. *out_removed receives 1 if
+ * the item was still pending, 0 if it was already executed or unknown.
+ * Cancelling a missing item is a no-op, not an error. Attaches to the engine
+ * handle.
+ */
+int32_t mako_cancel_queued(MakoEngine *engine, uint64_t id, int32_t *out_removed);
+
+/*
+ * v6: Copy the pending input-queue snapshot as UTF-8 JSON, an array of
+ * {"id":<u64>,"goal":<string>} ordered head first. This is core's single
+ * source of truth for the queue. Buffer-too-small behaves like mako_export:
+ * no bytes copied, *out_len is the required length. A buffer query may pass
+ * NULL with out_cap == 0. Attaches to the engine handle.
+ */
+int32_t mako_queue_snapshot(MakoEngine *engine,
+                            uint8_t *out_buf,
+                            size_t out_cap,
+                            size_t *out_len);
+
+/*
+ * v6: Retrieve the next run the engine auto-started by draining the input
+ * queue after a previous run finished. Returns MAKO_POLL_OK with a non-null
+ * *out_run, or MAKO_POLL_EMPTY with *out_run set to NULL when none is waiting.
+ * The host owns the returned run and must destroy it with mako_run_destroy.
+ * Attaches to the engine handle.
+ */
+int32_t mako_next_run(MakoEngine *engine, MakoRun **out_run);
 
 /*
  * Export a TaskMemo envelope as UTF-8 JSON. upto_seq is an inclusive journal

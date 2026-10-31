@@ -14,7 +14,7 @@ use ipnet::IpNet;
 use serde_json::Value;
 
 use crate::taskmemo::types::ToolCall;
-use crate::tools::ToolError;
+use crate::tools::{ToolError, ToolExecution};
 
 /// The stable effect class of a tool. This replaces the old per-tool
 /// `needs_confirm` decision so approval has one source of truth.
@@ -25,6 +25,20 @@ pub enum ToolEffect {
     Write,
     Shell,
     Network,
+}
+
+impl FromStr for ToolEffect {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "read_only" | "read-only" => Ok(Self::ReadOnly),
+            "write" => Ok(Self::Write),
+            "shell" => Ok(Self::Shell),
+            "network" => Ok(Self::Network),
+            other => Err(format!("unknown tool effect `{other}`")),
+        }
+    }
 }
 
 /// How often a side-effecting tool is allowed to run.
@@ -115,6 +129,21 @@ pub fn check(
     effect: ToolEffect,
     workspace_root: &Path,
 ) -> Result<(), ToolError> {
+    check_with_execution(profile, call, effect, workspace_root, ToolExecution::Worker)
+}
+
+/// Check a call knowing where it will execute.
+///
+/// The HTTP URL/IP allowlist describes the confined `http_request` worker's
+/// operand. In-process network adapters (MCP) have no URL operand in this
+/// sense; they are still gated by `allowed_tools` and by approval.
+pub fn check_with_execution(
+    profile: &Profile,
+    call: &ToolCall,
+    effect: ToolEffect,
+    workspace_root: &Path,
+    execution: ToolExecution,
+) -> Result<(), ToolError> {
     if !profile.allowed_tools.is_empty()
         && !profile.allowed_tools.iter().any(|name| name == &call.name)
     {
@@ -137,6 +166,7 @@ pub fn check(
             }
         }
         ToolEffect::Write => check_write_path(profile, call, workspace_root),
+        ToolEffect::Network if execution == ToolExecution::InProcess => Ok(()),
         ToolEffect::Network => check_http_url(profile, call),
         // Shell file/network policy is only enforceable by the OS sandbox; the
         // permission layer cannot statically understand an arbitrary command.
@@ -491,6 +521,34 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("not in http_allow_ips"));
+    }
+
+    #[test]
+    fn in_process_network_tools_skip_the_http_operand_allowlist() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let profile = default_profile(&workspace);
+        let call = call("mcp__demo__search", json!({"query": "mako"}));
+
+        check_with_execution(
+            &profile,
+            &call,
+            ToolEffect::Network,
+            &workspace,
+            ToolExecution::InProcess,
+        )
+        .unwrap();
+
+        let err = check_with_execution(
+            &profile,
+            &call,
+            ToolEffect::Network,
+            &workspace,
+            ToolExecution::Worker,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("url"));
     }
 
     #[cfg(unix)]

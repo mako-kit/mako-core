@@ -7,6 +7,7 @@
 mod errors;
 mod funcs;
 mod handles;
+mod images;
 
 #[cfg(test)]
 mod tests;

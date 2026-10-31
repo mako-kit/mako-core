@@ -24,9 +24,22 @@ pub mod sandbox;
 pub mod macos;
 
 pub use permission::{
-    check as check_permission, default_profile, validate_profile, ApprovalMode, HostSandbox,
-    Profile, ToolEffect,
+    check as check_permission, check_with_execution as check_permission_with_execution,
+    default_profile, validate_profile, ApprovalMode, HostSandbox, Profile, ToolEffect,
 };
+
+/// Where a tool executes.
+///
+/// This is deliberately independent of [`ToolEffect`]: the effect says whether
+/// a call needs approval and which sandbox policy applies, while the execution
+/// location says whether the engine runs the tool in its own process or sends
+/// it to a confined worker. Adapters that own their own transport (MCP) execute
+/// in-process; built-in side-effecting tools execute in a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolExecution {
+    InProcess,
+    Worker,
+}
 
 /// The model-visible description of a tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -125,8 +138,14 @@ impl ToolError {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
 
-    /// Stable effect class used by permission, approval, and worker routing.
+    /// Stable effect class used by permission and approval policy.
     fn effect(&self) -> ToolEffect;
+
+    /// Execution location. The default is fail-closed: an unknown tool is
+    /// treated as side-effecting work that must go through a confined worker.
+    fn execution(&self) -> ToolExecution {
+        ToolExecution::Worker
+    }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError>;
 
