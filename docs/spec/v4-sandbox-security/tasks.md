@@ -3,7 +3,7 @@
 > 对应 requirements / design。按依赖顺序，可增量编译验证。每条标注覆盖需求。
 > 实现：core 的 code agent。验证门槛：既有测试（MVP/v1/v2/v3）不回归；三层各有真实 OS 机制的验收。
 > 依赖安装（landlock 等 crate）走原则第十六条：code 向架构申请，架构装 + 验证。
-> 实现状态：实现任务已按代码回勾（2026-10-30 接手盘点）；macOS 已真机验收，Linux 路径未在真机验证，相关验收项保持未勾并注明。
+> 实现状态：实现任务已按代码回勾（2026-10-30 接手盘点）；macOS 已真机验收；**Linux 路径未亲验**（无 Linux 真机），相关验收项保持未勾并注明。
 
 - [x] 1. 权限 profile（第二层，先立，是沙箱/审批的配置源）
   - [x] 1.1 `tools/permission.rs`：`Profile`（allowed_tools / read_paths / write_paths / cred_denylist / shell_allow_network / http_allow_ips(IP/CIDR) / escape_hatch_tools / approval_mode / **host_sandbox 枚举 None/Delegated/FullResponsibility**）、`default_profile`：**写限 workspace 不含 taskdir；read_paths 收紧到 [workspace]+必要只读系统目录（不默认全盘可读，卡点6）；凭据 denylist（~/.ssh、~/.aws、~/.mako/mako.config.json，优先于 allowlist）**；shell 网络关、http IP allowlist 空、on-request、host_sandbox=None

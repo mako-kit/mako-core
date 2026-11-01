@@ -327,7 +327,7 @@ fn create_returns_null_on_failure_and_creates_an_idle_engine() {
     set_test_api_key();
     let temp = TempDir::new().unwrap();
     let invalid = b"{not json";
-    let mut engine = 1usize as *mut MakoEngine;
+    let mut engine = std::ptr::NonNull::<MakoEngine>::dangling().as_ptr();
     assert_eq!(
         mako_engine_create(invalid.as_ptr(), invalid.len(), &mut engine),
         MAKO_ERR_INVALID_ARG
@@ -601,7 +601,7 @@ fn background_panic_closes_without_a_terminal_event_and_poisoning_is_recoverable
     );
     assert_eq!(mako_task_status(engine), MAKO_STATUS_RUNNING);
 
-    let mut second_run = 1usize as *mut MakoRun;
+    let mut second_run = std::ptr::NonNull::<MakoRun>::dangling().as_ptr();
     assert_eq!(
         mako_submit(engine, b"retry".as_ptr(), 5, &mut second_run),
         MAKO_ERR_STATE_MISUSE
@@ -837,7 +837,7 @@ fn queue_entries_are_visible_cancellable_and_not_a_run_until_drained() {
     assert_eq!(mako_submit(engine, b"start".as_ptr(), 5, &mut run), MAKO_OK);
     model.wait_started();
 
-    let mut next = 1usize as *mut MakoRun;
+    let mut next = std::ptr::NonNull::<MakoRun>::dangling().as_ptr();
     assert_eq!(mako_next_run(engine, &mut next), MAKO_POLL_EMPTY);
     assert!(next.is_null());
 
@@ -871,7 +871,7 @@ fn queue_entries_are_visible_cancellable_and_not_a_run_until_drained() {
 
     // Queued items are not runs: nothing is auto-started while the current
     // run is still in flight.
-    let mut next = 1usize as *mut MakoRun;
+    let mut next = std::ptr::NonNull::<MakoRun>::dangling().as_ptr();
     assert_eq!(mako_next_run(engine, &mut next), MAKO_POLL_EMPTY);
     assert!(next.is_null());
 

@@ -141,7 +141,7 @@ mako_cancel(run) -> i32                                     // rt.block_on(handl
 ## 5. 状态/入口选择（需求 2.2）
 
 ```rust
-mako_task_status(eng, out_buf,cap,out_len) -> i32   // task_view() → status，JSON 或状态码
+mako_task_status(eng) -> i32   // task_view() → 状态码（MAKO_STATUS_*；非负）
 ```
 宿主启动读 status：无历史→submit；终态→continue_task；Running→resume。映射 core `task_view().status`，宿主零回放——与 CLI 同纪律。
 

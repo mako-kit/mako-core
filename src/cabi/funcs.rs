@@ -902,6 +902,7 @@ pub extern "C" fn mako_load(
 }
 
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // FFI entry point: the C caller owns the pointer contract.
 pub extern "C" fn mako_engine_destroy(engine: *mut MakoEngine) {
     ffi_guard_void(|| {
         if !engine.is_null() {
@@ -913,6 +914,7 @@ pub extern "C" fn mako_engine_destroy(engine: *mut MakoEngine) {
 }
 
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // FFI entry point: the C caller owns the pointer contract.
 pub extern "C" fn mako_run_destroy(run: *mut MakoRun) {
     ffi_guard_void(|| {
         if !run.is_null() {

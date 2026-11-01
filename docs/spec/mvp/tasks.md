@@ -74,9 +74,9 @@
   - _需求：验收清单的运行载体_
 
 - [x] 12. 验收测试（对应 requirements 验收清单；除 12.0 的 feature-gated hook 与 12.2 真实模型 dogfood 外完成）
-  - [ ] 12.0 测试替身与 fault hook：FakeModel / FakeTool / after_append 等 hook（feature gated）——FakeModel/FakeTool 与 CLI `--crash-after-event` 已覆盖主要场景；`after_append` 等 feature-gated hook 未单独实现
+  - [ ] 12.0 测试替身与 fault hook：FakeModel / FakeTool / after_append 等 hook（feature gated）——**未亲验**：FakeModel/FakeTool 与 CLI `--crash-after-event` 已覆盖主要场景；`after_append` 等 feature-gated hook 未单独实现
   - [x] 12.1 冒烟：读文件并总结（全文注入，模型拿到内容而非 hash）
-  - [ ] 12.2 真实任务：改文件（读→写→确认→终止）——无真实模型 dogfood 证据，未勾
+  - [ ] 12.2 真实任务：改文件（读→写→确认→终止）——**未亲验**：无真实模型 dogfood 证据（需模型 key + 外网），未勾
   - [x] 12.3 TaskLine 回放：当前真相可由 journal 得出
   - [x] 12.4 DetailBook 去重 + 完整性校验 + 路径穿越拒绝
   - [x] 12.5 kill-9 恢复：AssistantAction 后强杀，重启续跑不丢 pending、不重放非幂等动作

@@ -2,6 +2,7 @@
 
 > 对应 requirements / design。按依赖顺序，可增量编译验证。每条标注覆盖需求。
 > 验证门槛：既有测试（MVP/v1/v2/v3）不回归；新增用例全绿；engine/taskmemo/tools 零改动；v3 C ABI 函数签名不变。
+> **未亲验**：未对真实 MCP server（如 npx 启动的第三方 server）做 dogfood；MCP 验收覆盖协议帧、进程内执行、审批与 journal 洁净，属替身级验证。
 
 - [x] 1. 模块骨架与落点
   - [x] 1.1 建 `src/capability/{mod.rs, mcp/{mod,transport,client,tool}.rs, skills/mod.rs}`，`lib.rs` 加 `pub mod capability;`

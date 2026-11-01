@@ -40,8 +40,8 @@
   - [x] 4.4 `supports_images()` 默认 false；`OpenAiClient` 配置开启；发图给不支持模型返回 `UnsupportedImages`
   - _需求：3.1–3.4_
 
-- [x] 5. 验收（去掉脆弱门槛，用稳定断言；5.1 的 CI rg 门禁未配置）
-  - [ ] 5.1 内核边界：`engine`/`taskmemo` 不 import `tools::common::*`/`tools::macos::*` 具体实现 —— 由 **CI `rg` 检查 + review 门禁**保证（Rust 测试无法稳定断言"不 import"；不写临时脚本、不拆 crate）——review 门禁已执行；仓库无 CI，`rg` 门禁未自动化
+- [x] 5. 验收（去掉脆弱门槛，用稳定断言）
+  - [x] 5.1 内核边界：`engine`/`taskmemo` 不 import `tools::common::*`/`tools::macos::*` 具体实现 —— 改为仓库内测试 `tests/kernel_boundary.rs`（扫描源码，`cargo test` 即生效，不依赖 CI；不写临时脚本、不拆 crate）
   - [x] 5.2 平台工具集：macOS `default_registry()` 含且仅含 read_file/write_file/http_request/shell（工具名断言）
   - [x] 5.3 既有 54 测试全绿（不回归）
   - [x] 5.4 多模态序列化：text+image_url JSON 符合 OpenAI 格式；base64 与远程 URL 两路覆盖

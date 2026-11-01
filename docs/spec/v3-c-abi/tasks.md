@@ -3,6 +3,7 @@
 > 对应 requirements / design。按依赖顺序，可增量编译验证。每条标注覆盖需求。
 > 验证门槛：既有 85+ 测试不回归（Rust 直调）；C ABI 新用例全绿；engine/taskmemo/tools 零改动。
 > 实现状态：已按 `src/cabi/` 与 C ABI 测试回勾（2026-10-30 接手盘点）。
+> **冻结清单**：`docs/spec/v3-c-abi/abi-freeze.md`（头文件/实现/符号三向门禁：`tests/abi_manifest.rs`）。
 
 - [x] 1. 工程准备
   - [x] 1.1 `Cargo.toml` 加 `[lib] crate-type = ["rlib", "cdylib"]`
