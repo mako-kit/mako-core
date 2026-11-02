@@ -20,7 +20,7 @@ pub use engine::{
     Engine, EngineConfig, EngineError, EventStream, QueuedInput, RunHandle, SteerOutcome,
     MAX_INLINE_BYTES,
 };
-pub use event::{Decision, Event, EventEnvelope, RunStatus};
+pub use event::{Decision, ErrorReason, Event, EventEnvelope, RunStatus};
 pub use model::{openai::OpenAiClient, Message, ModelClient, ModelError, ModelReply};
 pub use taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 pub use taskmemo::envelope::{

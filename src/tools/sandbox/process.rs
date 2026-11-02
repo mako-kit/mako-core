@@ -39,7 +39,7 @@ pub(crate) fn resolve_worker_path(explicit: Option<&Path>) -> Result<PathBuf, To
         return require_worker(Path::new(&path), WORKER_PATH_ENV);
     }
 
-    Err(ToolError::failed(
+    Err(ToolError::worker_unavailable(
         "worker",
         format!(
             "mako-worker not found (set worker_path, place it next to the host executable, or set {WORKER_PATH_ENV})"
@@ -49,7 +49,7 @@ pub(crate) fn resolve_worker_path(explicit: Option<&Path>) -> Result<PathBuf, To
 
 fn require_worker(path: &Path, source: &str) -> Result<PathBuf, ToolError> {
     if !path.is_file() {
-        return Err(ToolError::failed(
+        return Err(ToolError::worker_unavailable(
             "worker",
             format!(
                 "worker from {source} does not exist or is not a file: {}",
@@ -58,7 +58,7 @@ fn require_worker(path: &Path, source: &str) -> Result<PathBuf, ToolError> {
         ));
     }
     let canonical = fs::canonicalize(path).map_err(|err| {
-        ToolError::failed(
+        ToolError::worker_unavailable(
             "worker",
             format!(
                 "worker from {source} cannot be resolved ({}): {err}",
@@ -69,7 +69,7 @@ fn require_worker(path: &Path, source: &str) -> Result<PathBuf, ToolError> {
     if canonical.is_file() {
         Ok(canonical)
     } else {
-        Err(ToolError::failed(
+        Err(ToolError::worker_unavailable(
             "worker",
             format!(
                 "worker from {source} does not exist or is not a file: {}",
@@ -148,23 +148,23 @@ pub(crate) async fn run(spec: LaunchSpec) -> Result<WorkerResponse, ToolError> {
         });
     }
 
-    let mut child = command
-        .spawn()
-        .map_err(|err| ToolError::failed(&tool, format!("failed to start mako-worker: {err}")))?;
+    let mut child = command.spawn().map_err(|err| {
+        ToolError::worker_unavailable(&tool, format!("failed to start mako-worker: {err}"))
+    })?;
     let pid = child.id();
     let mut group_guard = ProcessGroupGuard::new(pid);
     let mut stdin = child
         .stdin
         .take()
-        .ok_or_else(|| ToolError::failed(&tool, "worker stdin is unavailable"))?;
+        .ok_or_else(|| ToolError::worker_unavailable(&tool, "worker stdin is unavailable"))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| ToolError::failed(&tool, "worker stdout is unavailable"))?;
+        .ok_or_else(|| ToolError::worker_unavailable(&tool, "worker stdout is unavailable"))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| ToolError::failed(&tool, "worker stderr is unavailable"))?;
+        .ok_or_else(|| ToolError::worker_unavailable(&tool, "worker stderr is unavailable"))?;
 
     let request = serde_json::to_vec(&worker_request).map_err(|err| {
         ToolError::failed(&tool, format!("failed to encode worker request: {err}"))
@@ -186,7 +186,7 @@ pub(crate) async fn run(spec: LaunchSpec) -> Result<WorkerResponse, ToolError> {
     if let Err(err) = write_result {
         group_guard.kill();
         let _ = child.wait().await;
-        return Err(ToolError::failed(
+        return Err(ToolError::worker_unavailable(
             &tool,
             format!("failed to send worker request: {err}"),
         ));
@@ -196,7 +196,7 @@ pub(crate) async fn run(spec: LaunchSpec) -> Result<WorkerResponse, ToolError> {
         Ok(Ok(status)) => status,
         Ok(Err(err)) => {
             group_guard.kill();
-            return Err(ToolError::failed(
+            return Err(ToolError::worker_unavailable(
                 &tool,
                 format!("failed to wait for worker: {err}"),
             ));
@@ -213,18 +213,26 @@ pub(crate) async fn run(spec: LaunchSpec) -> Result<WorkerResponse, ToolError> {
     group_guard.disarm();
     let stdout = stdout_task
         .await
-        .map_err(|err| ToolError::failed(&tool, format!("worker stdout task failed: {err}")))?
-        .map_err(|err| ToolError::failed(&tool, format!("failed to read worker stdout: {err}")))?;
+        .map_err(|err| {
+            ToolError::worker_unavailable(&tool, format!("worker stdout task failed: {err}"))
+        })?
+        .map_err(|err| {
+            ToolError::worker_unavailable(&tool, format!("failed to read worker stdout: {err}"))
+        })?;
     let stderr = stderr_task
         .await
-        .map_err(|err| ToolError::failed(&tool, format!("worker stderr task failed: {err}")))?
-        .map_err(|err| ToolError::failed(&tool, format!("failed to read worker stderr: {err}")))?;
+        .map_err(|err| {
+            ToolError::worker_unavailable(&tool, format!("worker stderr task failed: {err}"))
+        })?
+        .map_err(|err| {
+            ToolError::worker_unavailable(&tool, format!("failed to read worker stderr: {err}"))
+        })?;
 
     let line = stdout
         .split(|byte| *byte == b'\n')
         .find(|line| !line.iter().all(u8::is_ascii_whitespace))
         .ok_or_else(|| {
-            ToolError::failed(
+            ToolError::worker_unavailable(
                 &tool,
                 format!(
                     "worker exited without a response (status {status}): {}",
@@ -233,7 +241,7 @@ pub(crate) async fn run(spec: LaunchSpec) -> Result<WorkerResponse, ToolError> {
             )
         })?;
     let response: WorkerResponse = serde_json::from_slice(line).map_err(|err| {
-        ToolError::failed(
+        ToolError::worker_unavailable(
             &tool,
             format!(
                 "invalid worker response: {err}; stderr: {}",
@@ -242,7 +250,7 @@ pub(crate) async fn run(spec: LaunchSpec) -> Result<WorkerResponse, ToolError> {
         )
     })?;
     if response.protocol_version != WORKER_PROTOCOL_VERSION {
-        return Err(ToolError::failed(
+        return Err(ToolError::worker_unavailable(
             &tool,
             format!(
                 "worker protocol version {} does not match core version {}",
@@ -251,7 +259,7 @@ pub(crate) async fn run(spec: LaunchSpec) -> Result<WorkerResponse, ToolError> {
         ));
     }
     if !status.success() {
-        return Err(ToolError::failed(
+        return Err(ToolError::worker_unavailable(
             &tool,
             format!(
                 "worker exited with {status}: {}",

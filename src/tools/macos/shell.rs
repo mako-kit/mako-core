@@ -104,6 +104,7 @@ impl Tool for ShellTool {
             content,
             kind: DetailKind::ShellOutput,
             is_error: !success,
+            error_reason: (!success).then_some(crate::event::ErrorReason::ToolFailed),
             summary,
             metadata: json!({
                 "command": command_text,

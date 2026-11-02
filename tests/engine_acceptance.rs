@@ -11,9 +11,9 @@ use mako_core::model::{Message, ModelClient, ModelError, ModelReply, ToolCall};
 use mako_core::taskmemo::detailbook::{DetailBook, FsDetailBook};
 use mako_core::taskmemo::taskline::{FsTaskLine, TaskEvent, TaskLine};
 use mako_core::{
-    assemble_with, CapabilitySpec, ContentBlock, Decision, Engine, EngineConfig, Event, ImageError,
-    ImageSource, McpConnector, McpServerSpec, RunStatus, TaskInput, Tool, ToolEffect,
-    ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
+    assemble_with, ApprovalMode, CapabilitySpec, ContentBlock, Decision, Engine, EngineConfig,
+    ErrorReason, Event, ImageError, ImageSource, McpConnector, McpServerSpec, RunStatus, TaskInput,
+    Tool, ToolEffect, ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -176,6 +176,42 @@ impl Tool for EchoTool {
             b"hello".to_vec(),
             "echoed",
         ))
+    }
+}
+
+struct FailingTool {
+    spec: ToolSpec,
+}
+
+impl FailingTool {
+    fn new() -> Self {
+        Self {
+            spec: ToolSpec {
+                name: "failing".into(),
+                description: "always fails".into(),
+                parameters: json!({"type": "object"}),
+                idempotent: true,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for FailingTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    fn execution(&self) -> ToolExecution {
+        ToolExecution::InProcess
+    }
+
+    async fn execute(&self, _args: Value) -> Result<ToolOutput, mako_core::ToolError> {
+        Err(mako_core::ToolError::failed("failing", "boom"))
     }
 }
 
@@ -511,13 +547,82 @@ async fn cancellation_finishes_the_journaled_run() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     handle.cancel().await.unwrap();
 
-    while let Some(envelope) = events.recv().await {
-        if matches!(envelope.event, Event::Error { .. }) {
-            break;
+    let reason = loop {
+        match events.recv().await {
+            Some(envelope) => {
+                if let Event::Error { reason, .. } = envelope.event {
+                    break reason;
+                }
+            }
+            None => panic!("event stream ended without an error"),
         }
-    }
+    };
+    assert_eq!(reason, ErrorReason::Cancelled);
     assert_eq!(handle.status(), RunStatus::Cancelled);
     assert_eq!(engine.task_view().unwrap().status, RunStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn tool_failure_reports_tool_failed_reason() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptModel::new(vec![
+        ModelReply::calls(vec![ToolCall::new("c1", "failing", json!({}))]),
+        ModelReply::text("done"),
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.register(FailingTool::new()).unwrap();
+    let engine = Engine::new(EngineConfig::new(dir.path()), model, tools).unwrap();
+    let (_handle, mut events) = engine.submit("go".into()).await.unwrap();
+
+    let mut reason = None;
+    while let Some(envelope) = events.recv().await {
+        match envelope.event {
+            Event::ActionResult {
+                call_id,
+                error_reason,
+                ..
+            } if call_id == "c1" => reason = error_reason,
+            Event::Done { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(reason, Some(ErrorReason::ToolFailed));
+}
+
+#[tokio::test]
+async fn missing_worker_reports_worker_missing_reason() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let model = Arc::new(ScriptModel::new(vec![
+        ModelReply::calls(vec![ToolCall::new(
+            "c1",
+            "write_file",
+            json!({"path": "x.txt", "content": "x"}),
+        )]),
+        ModelReply::text("done"),
+    ]));
+    let mut config = EngineConfig::new(dir.path().join("task")).with_workspace_root(&workspace);
+    config.worker_path = Some(dir.path().join("missing-worker"));
+    config.profile.host_sandbox = mako_core::HostSandbox::Delegated;
+    config.profile.approval_mode = ApprovalMode::FullAccess;
+    let tools = mako_core::default_registry(&config.tool_config()).unwrap();
+    let engine = Engine::new(config, model, tools).unwrap();
+    let (_handle, mut events) = engine.submit("go".into()).await.unwrap();
+
+    let mut reason = None;
+    while let Some(envelope) = events.recv().await {
+        match envelope.event {
+            Event::ActionResult {
+                call_id,
+                error_reason,
+                ..
+            } if call_id == "c1" => reason = error_reason,
+            Event::Done { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(reason, Some(ErrorReason::WorkerMissing));
 }
 
 #[tokio::test]
@@ -1145,7 +1250,7 @@ async fn resume_with_image(image: ImageSource) -> (tempfile::TempDir, Arc<Script
     let message = loop {
         match events.recv().await {
             Some(envelope) => {
-                if let Event::Error { message } = envelope.event {
+                if let Event::Error { message, .. } = envelope.event {
                     break message;
                 }
             }

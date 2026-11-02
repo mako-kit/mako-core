@@ -5,6 +5,7 @@ pub mod openai;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::event::ErrorReason;
 use crate::tools::ToolSpec;
 
 pub use crate::taskmemo::{ContentBlock, ImageSource, ToolCall};
@@ -117,6 +118,9 @@ impl ModelReply {
 
 #[derive(Debug, Error)]
 pub enum ModelError {
+    #[error("model api key is missing")]
+    MissingKey,
+
     #[error("model request failed: {0}")]
     Request(String),
 
@@ -137,6 +141,74 @@ pub enum ModelError {
 
     #[error("images are only allowed in user messages, got role `{0}`")]
     ImageInNonUserMessage(String),
+}
+
+impl ModelError {
+    pub fn reason(&self) -> ErrorReason {
+        match self {
+            Self::MissingKey => ErrorReason::MissingKey,
+            Self::Timeout => ErrorReason::Timeout,
+            Self::Http { status, body } => classify_http(*status, body),
+            Self::Request(message) => classify_transport(message),
+            Self::Protocol(_)
+            | Self::UnsupportedImages
+            | Self::UnresolvedImage
+            | Self::ImageInNonUserMessage(_) => ErrorReason::Internal,
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        self.reason().retryable()
+    }
+
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Http { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+fn classify_http(status: u16, body: &str) -> ErrorReason {
+    let body = body.to_ascii_lowercase();
+    match status {
+        401 | 403 => ErrorReason::AuthFailed,
+        429 => ErrorReason::RateLimited,
+        404 if body.contains("model") => ErrorReason::ModelNotFound,
+        408 => ErrorReason::Timeout,
+        _ if is_context_overflow(&body) => ErrorReason::ContextLengthExceeded,
+        400 if body.contains("unsupported")
+            || body.contains("unknown parameter")
+            || body.contains("unrecognized") =>
+        {
+            ErrorReason::UnsupportedParam
+        }
+        _ => ErrorReason::Internal,
+    }
+}
+
+fn is_context_overflow(body: &str) -> bool {
+    body.contains("context_length_exceeded")
+        || body.contains("maximum context length")
+        || body.contains("context length")
+        || body.contains("too many tokens")
+}
+
+fn classify_transport(message: &str) -> ErrorReason {
+    let message = message.to_ascii_lowercase();
+    if message.contains("dns")
+        || message.contains("resolve")
+        || message.contains("connect")
+        || message.contains("connection")
+        || message.contains("tls")
+        || message.contains("certificate")
+        || message.contains("unreachable")
+        || message.contains("error sending request")
+    {
+        ErrorReason::EndpointUnreachable
+    } else {
+        ErrorReason::Internal
+    }
 }
 
 /// Receives streamed assistant text as it arrives. The engine passes a sink
@@ -192,5 +264,118 @@ pub trait ModelClient: Send + Sync {
     /// the resulting image URLs.
     fn supports_images(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_key_maps_to_missing_key() {
+        let err = ModelError::MissingKey;
+        assert_eq!(err.reason(), ErrorReason::MissingKey);
+        assert!(!err.retryable());
+        assert_eq!(err.http_status(), None);
+    }
+
+    #[test]
+    fn http_401_and_403_map_to_auth_failed() {
+        for status in [401, 403] {
+            let err = ModelError::Http {
+                status,
+                body: "invalid token".into(),
+            };
+            assert_eq!(err.reason(), ErrorReason::AuthFailed);
+            assert!(!err.retryable());
+            assert_eq!(err.http_status(), Some(status));
+        }
+    }
+
+    #[test]
+    fn http_429_maps_to_rate_limited() {
+        let err = ModelError::Http {
+            status: 429,
+            body: "slow down".into(),
+        };
+        assert_eq!(err.reason(), ErrorReason::RateLimited);
+        assert!(err.retryable());
+        assert_eq!(err.http_status(), Some(429));
+    }
+
+    #[test]
+    fn transport_resolution_failure_maps_to_endpoint_unreachable() {
+        let err = ModelError::Request("dns error: failed to resolve host".into());
+        assert_eq!(err.reason(), ErrorReason::EndpointUnreachable);
+        assert!(err.retryable());
+    }
+
+    #[test]
+    fn http_404_naming_a_model_maps_to_model_not_found() {
+        let err = ModelError::Http {
+            status: 404,
+            body: "The model `gpt-9` does not exist".into(),
+        };
+        assert_eq!(err.reason(), ErrorReason::ModelNotFound);
+        assert!(!err.retryable());
+    }
+
+    #[test]
+    fn unsupported_parameter_maps_and_keeps_the_name_in_message() {
+        let err = ModelError::Http {
+            status: 400,
+            body: r#"{"error":{"message":"Unsupported parameter: 'temperature'"}}"#.into(),
+        };
+        assert_eq!(err.reason(), ErrorReason::UnsupportedParam);
+        assert!(!err.retryable());
+        assert!(err.to_string().contains("temperature"));
+    }
+
+    #[test]
+    fn context_overflow_maps_to_context_length_exceeded() {
+        let err = ModelError::Http {
+            status: 400,
+            body: r#"{"error":{"code":"context_length_exceeded"}}"#.into(),
+        };
+        assert_eq!(err.reason(), ErrorReason::ContextLengthExceeded);
+        assert!(!err.retryable());
+    }
+
+    #[test]
+    fn timeout_maps_to_timeout() {
+        let err = ModelError::Timeout;
+        assert_eq!(err.reason(), ErrorReason::Timeout);
+        assert!(err.retryable());
+    }
+
+    #[test]
+    fn protocol_error_maps_to_internal() {
+        let err = ModelError::Protocol("bad json".into());
+        assert_eq!(err.reason(), ErrorReason::Internal);
+        assert!(!err.retryable());
+    }
+
+    #[test]
+    fn retryable_is_exactly_the_three_transient_reasons() {
+        for reason in [
+            ErrorReason::RateLimited,
+            ErrorReason::EndpointUnreachable,
+            ErrorReason::Timeout,
+        ] {
+            assert!(reason.retryable(), "{reason:?} should retry");
+        }
+        for reason in [
+            ErrorReason::MissingKey,
+            ErrorReason::AuthFailed,
+            ErrorReason::ModelNotFound,
+            ErrorReason::UnsupportedParam,
+            ErrorReason::ContextLengthExceeded,
+            ErrorReason::Cancelled,
+            ErrorReason::WorkerMissing,
+            ErrorReason::ToolFailed,
+            ErrorReason::Internal,
+        ] {
+            assert!(!reason.retryable(), "{reason:?} should not retry");
+        }
     }
 }

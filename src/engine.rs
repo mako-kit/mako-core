@@ -17,8 +17,10 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 use uuid::Uuid;
 
-use crate::event::{Decision, Event, EventEnvelope, RunStatus};
-use crate::model::{ContentBlock, DeltaSink, ImageSource, Message, ModelClient, ModelReply};
+use crate::event::{Decision, ErrorReason, Event, EventEnvelope, RunStatus};
+use crate::model::{
+    ContentBlock, DeltaSink, ImageSource, Message, ModelClient, ModelError, ModelReply,
+};
 use crate::taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 use crate::taskmemo::envelope::{export_taskmemo, load_taskmemo, Envelope, EnvelopeError};
 use crate::taskmemo::taskline::{
@@ -27,7 +29,7 @@ use crate::taskmemo::taskline::{
 use crate::taskmemo::{ImageError, LoadError, TaskInput};
 use crate::tools::{
     check_permission_with_execution, default_profile, sandbox, validate_profile, ApprovalMode,
-    Profile, ToolConfig, ToolEffect, ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
+    Profile, ToolConfig, ToolEffect, ToolError, ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
 };
 
 /// Maximum amount of a tool result placed in the model view. The full result
@@ -785,7 +787,7 @@ impl ControlInbox {
                 result = &mut future => {
                     return match result {
                         Ok(reply) => ChatOutcome::Reply(reply),
-                        Err(err) => ChatOutcome::Failed(err.to_string()),
+                        Err(err) => ChatOutcome::Failed(err),
                     };
                 }
                 _ = &mut timer => return ChatOutcome::Timeout,
@@ -824,7 +826,7 @@ impl ControlInbox {
                 result = &mut future => {
                     return match result {
                         Ok(reply) => ChatOutcome::Reply(reply),
-                        Err(err) => ChatOutcome::Failed(err.to_string()),
+                        Err(err) => ChatOutcome::Failed(err),
                     };
                 }
                 _ = &mut timer => return ChatOutcome::Timeout,
@@ -868,7 +870,7 @@ enum ChatOutcome {
     Reply(ModelReply),
     Cancelled,
     Timeout,
-    Failed(String),
+    Failed(ModelError),
 }
 
 enum BatchOutcome {
@@ -892,10 +894,46 @@ enum LoopOutcome {
     Interrupted {
         reason: String,
     },
-    Failed {
-        reason: String,
-    },
+    Failed(Failure),
     AlreadyTerminal(RunStatus),
+}
+
+/// A terminal run failure with the machine-readable cause the host needs.
+struct Failure {
+    message: String,
+    reason: ErrorReason,
+    retryable: bool,
+    http_status: Option<u16>,
+}
+
+impl Failure {
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            reason: ErrorReason::Internal,
+            retryable: false,
+            http_status: None,
+        }
+    }
+
+    fn timeout(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            reason: ErrorReason::Timeout,
+            retryable: true,
+            http_status: None,
+        }
+    }
+
+    fn from_model(err: ModelError) -> Self {
+        let reason = err.reason();
+        Self {
+            message: err.to_string(),
+            reason,
+            retryable: reason.retryable(),
+            http_status: err.http_status(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -993,9 +1031,7 @@ async fn run_task(
 ) {
     let outcome = match run_loop(&inner, &mut inbox, &mut emitter, resume).await {
         Ok(outcome) => outcome,
-        Err(err) => LoopOutcome::Failed {
-            reason: err.to_string(),
-        },
+        Err(err) => LoopOutcome::Failed(Failure::internal(err.to_string())),
     };
     // Terminal race (v6 design §3 洞4): the run has stopped advancing, so any
     // steer still buffered in the inbox — or that arrived after the loop
@@ -1134,6 +1170,7 @@ async fn run_loop(
                     detail_ref: detail,
                     summary: "rejected".into(),
                     is_error: true,
+                    error_reason: None,
                 });
                 batch
                     .pending
@@ -1147,9 +1184,9 @@ async fn run_loop(
                     turns: turn_count,
                     final_recorded: false,
                 },
-                None => LoopOutcome::Failed {
-                    reason: "model returned neither text nor tool calls".into(),
-                },
+                None => LoopOutcome::Failed(Failure::internal(
+                    "model returned neither text nor tool calls",
+                )),
             });
         }
         if !batch.pending.is_empty() {
@@ -1220,12 +1257,12 @@ async fn run_loop(
                 return Ok(LoopOutcome::Cancelled { reason: None });
             }
             ChatOutcome::Timeout => {
-                return Ok(LoopOutcome::Failed {
-                    reason: "model request timed out".into(),
-                });
+                return Ok(LoopOutcome::Failed(Failure::timeout(
+                    "model request timed out",
+                )));
             }
-            ChatOutcome::Failed(reason) => {
-                return Ok(LoopOutcome::Failed { reason });
+            ChatOutcome::Failed(err) => {
+                return Ok(LoopOutcome::Failed(Failure::from_model(err)));
             }
         };
 
@@ -1246,9 +1283,9 @@ async fn run_loop(
                     turns: turn_count,
                     final_recorded: false,
                 },
-                None => LoopOutcome::Failed {
-                    reason: "model returned neither text nor tool calls".into(),
-                },
+                None => LoopOutcome::Failed(Failure::internal(
+                    "model returned neither text nor tool calls",
+                )),
             });
         }
 
@@ -1537,14 +1574,10 @@ fn record_rejection(
     messages: &mut Vec<Message>,
     emitter: &mut EventEmitter,
 ) -> Result<(), EngineError> {
-    record_tool_output(
-        inner,
-        batch,
-        call,
-        ToolOutput::error(DetailKind::Rejected, "user rejected"),
-        messages,
-        emitter,
-    )
+    let mut output = ToolOutput::error(DetailKind::Rejected, "user rejected");
+    // A rejection is a user decision, not a tool failure: no ErrorReason applies.
+    output.error_reason = None;
+    record_tool_output(inner, batch, call, output, messages, emitter)
 }
 
 fn record_tool_output(
@@ -1571,6 +1604,7 @@ fn record_tool_output(
         detail_ref: detail,
         summary: output.summary,
         is_error: output.is_error,
+        error_reason: output.error_reason,
     });
     Ok(())
 }
@@ -1617,7 +1651,13 @@ async fn execute_confined_tool(
         .await
     {
         Ok(output) => output,
-        Err(err) => ToolOutput::error(DetailKind::ToolError, err.to_string()),
+        Err(err) => {
+            let reason = match &err {
+                ToolError::WorkerUnavailable { .. } => ErrorReason::WorkerMissing,
+                _ => ErrorReason::ToolFailed,
+            };
+            ToolOutput::error(DetailKind::ToolError, err.to_string()).with_error_reason(reason)
+        }
     }
 }
 
@@ -2002,7 +2042,12 @@ async fn finalize(
                 *lock(&status) = terminal_status;
                 clear_active(&mut active, &run_id);
                 drop(active);
-                emitter.emit(Event::Error { message });
+                emitter.emit(Event::Error {
+                    message,
+                    reason: ErrorReason::Internal,
+                    retryable: false,
+                    http_status: None,
+                });
                 return;
             }
         }
@@ -2010,6 +2055,9 @@ async fn finalize(
             terminal_status = RunStatus::Cancelled;
             host_event = Some(Event::Error {
                 message: reason.clone().unwrap_or_else(|| "run cancelled".into()),
+                reason: ErrorReason::Cancelled,
+                retryable: false,
+                http_status: None,
             });
             let _ = close_terminal_pending_calls(&inner);
             let _ = inner.append(TaskEvent::RunFinished {
@@ -2021,6 +2069,9 @@ async fn finalize(
             terminal_status = RunStatus::BudgetExceeded;
             host_event = Some(Event::Error {
                 message: format!("budget exceeded: {reason}"),
+                reason: ErrorReason::Internal,
+                retryable: false,
+                http_status: None,
             });
             let _ = close_terminal_pending_calls(&inner);
             let _ = inner.append(TaskEvent::RunFinished {
@@ -2030,8 +2081,16 @@ async fn finalize(
         }
         LoopOutcome::Interrupted { reason } => {
             terminal_status = RunStatus::Interrupted;
+            let error_reason = if reason.to_ascii_lowercase().contains("timeout") {
+                ErrorReason::Timeout
+            } else {
+                ErrorReason::Internal
+            };
             host_event = Some(Event::Error {
                 message: format!("run interrupted: {reason}"),
+                reason: error_reason,
+                retryable: error_reason.retryable(),
+                http_status: None,
             });
             let _ = close_terminal_pending_calls(&inner);
             let _ = inner.append(TaskEvent::RunFinished {
@@ -2039,15 +2098,23 @@ async fn finalize(
                 reason: Some(reason),
             });
         }
-        LoopOutcome::Failed { reason } => {
+        LoopOutcome::Failed(Failure {
+            message,
+            reason,
+            retryable,
+            http_status,
+        }) => {
             terminal_status = RunStatus::Failed;
             host_event = Some(Event::Error {
-                message: format!("run failed: {reason}"),
+                message: format!("run failed: {message}"),
+                reason,
+                retryable,
+                http_status,
             });
             let _ = close_terminal_pending_calls(&inner);
             let _ = inner.append(TaskEvent::RunFinished {
                 status: RunStatus::Failed,
-                reason: Some(reason),
+                reason: Some(message),
             });
         }
         LoopOutcome::AlreadyTerminal(existing) => {

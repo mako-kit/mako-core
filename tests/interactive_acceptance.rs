@@ -523,9 +523,9 @@ async fn steering_does_not_bypass_the_turn_budget() {
     release.send(()).unwrap();
 
     let events = drain(&mut stream).await;
-    assert!(events
-        .iter()
-        .any(|event| matches!(event, Event::Error { message } if message.contains("max turns"))));
+    assert!(events.iter().any(
+        |event| matches!(event, Event::Error { message, .. } if message.contains("max turns"))
+    ));
     let (_queued_handle, mut queued_stream) = engine.next_run().await.expect("steer downgraded");
     drain(&mut queued_stream).await;
 

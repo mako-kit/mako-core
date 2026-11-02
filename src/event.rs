@@ -51,6 +51,8 @@ pub enum Event {
         detail_ref: DetailRef,
         summary: String,
         is_error: bool,
+        #[serde(default)]
+        error_reason: Option<ErrorReason>,
     },
     Done {
         answer: String,
@@ -58,7 +60,43 @@ pub enum Event {
     },
     Error {
         message: String,
+        #[serde(default)]
+        reason: ErrorReason,
+        #[serde(default)]
+        retryable: bool,
+        #[serde(default)]
+        http_status: Option<u16>,
     },
+}
+
+/// Machine-readable cause of a failed run or tool action.
+///
+/// `message` stays human-readable; hosts branch on this enum, never on text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorReason {
+    MissingKey,
+    AuthFailed,
+    RateLimited,
+    EndpointUnreachable,
+    ModelNotFound,
+    UnsupportedParam,
+    ContextLengthExceeded,
+    Cancelled,
+    Timeout,
+    WorkerMissing,
+    ToolFailed,
+    #[default]
+    Internal,
+}
+
+impl ErrorReason {
+    pub fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited | Self::EndpointUnreachable | Self::Timeout
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,5 +129,83 @@ impl RunStatus {
             self,
             Self::Done | Self::Failed | Self::Cancelled | Self::BudgetExceeded | Self::Interrupted
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn old_error_json_defaults_to_internal_and_not_retryable() {
+        let event: Event = serde_json::from_value(json!({
+            "type": "error",
+            "message": "boom"
+        }))
+        .unwrap();
+        assert_eq!(
+            event,
+            Event::Error {
+                message: "boom".into(),
+                reason: ErrorReason::Internal,
+                retryable: false,
+                http_status: None,
+            }
+        );
+    }
+
+    #[test]
+    fn old_action_result_json_defaults_to_no_error_reason() {
+        let event: Event = serde_json::from_value(json!({
+            "type": "action_result",
+            "call_id": "c1",
+            "detail_ref": {"key": "aa", "bytes": 1, "kind": "generic"},
+            "summary": "x",
+            "is_error": true
+        }))
+        .unwrap();
+        match event {
+            Event::ActionResult { error_reason, .. } => assert_eq!(error_reason, None),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn error_json_exposes_all_machine_fields() {
+        let value = serde_json::to_value(Event::Error {
+            message: "slow down".into(),
+            reason: ErrorReason::RateLimited,
+            retryable: true,
+            http_status: Some(429),
+        })
+        .unwrap();
+        assert_eq!(value["reason"], "rate_limited");
+        assert_eq!(value["retryable"], true);
+        assert_eq!(value["http_status"], 429);
+    }
+
+    #[test]
+    fn every_reason_has_the_frozen_wire_name() {
+        let cases = [
+            (ErrorReason::MissingKey, "missing_key"),
+            (ErrorReason::AuthFailed, "auth_failed"),
+            (ErrorReason::RateLimited, "rate_limited"),
+            (ErrorReason::EndpointUnreachable, "endpoint_unreachable"),
+            (ErrorReason::ModelNotFound, "model_not_found"),
+            (ErrorReason::UnsupportedParam, "unsupported_param"),
+            (
+                ErrorReason::ContextLengthExceeded,
+                "context_length_exceeded",
+            ),
+            (ErrorReason::Cancelled, "cancelled"),
+            (ErrorReason::Timeout, "timeout"),
+            (ErrorReason::WorkerMissing, "worker_missing"),
+            (ErrorReason::ToolFailed, "tool_failed"),
+            (ErrorReason::Internal, "internal"),
+        ];
+        for (reason, wire) in cases {
+            assert_eq!(serde_json::to_value(reason).unwrap(), wire);
+        }
     }
 }

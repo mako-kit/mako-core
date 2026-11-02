@@ -202,6 +202,9 @@ impl ModelClient for OpenAiClient {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<ModelReply, ModelError> {
+        if self.api_key.is_empty() {
+            return Err(ModelError::MissingKey);
+        }
         let body = self.build_body(messages, tools, false)?;
 
         let request = self
@@ -264,6 +267,9 @@ impl ModelClient for OpenAiClient {
     ) -> Result<ModelReply, ModelError> {
         use futures_util::StreamExt as _;
 
+        if self.api_key.is_empty() {
+            return Err(ModelError::MissingKey);
+        }
         let body = self.build_body(messages, tools, true)?;
         let request = self
             .authorized(self.client.post(self.endpoint()).timeout(self.timeout))

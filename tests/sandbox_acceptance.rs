@@ -4,7 +4,7 @@ use std::time::Duration;
 use mako_core::tools::sandbox::{
     platform_sandbox, policy_from_profile, ConfinedAction, WorkerKind,
 };
-use mako_core::{default_profile, HostSandbox, Profile};
+use mako_core::{default_profile, HostSandbox, Profile, ToolError};
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -46,6 +46,7 @@ async fn missing_worker_fails_closed() {
         )
         .await
         .unwrap_err();
+    assert!(matches!(err, ToolError::WorkerUnavailable { .. }));
     assert!(err.to_string().contains("does not exist"));
 }
 

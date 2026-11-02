@@ -130,6 +130,7 @@ impl WorkerResponse {
                     content,
                     kind,
                     is_error,
+                    error_reason: is_error.then_some(crate::event::ErrorReason::ToolFailed),
                     summary,
                     metadata,
                 })

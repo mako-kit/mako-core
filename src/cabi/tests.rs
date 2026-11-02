@@ -472,6 +472,8 @@ fn poll_is_non_blocking_and_buffer_too_small_retains_the_event() {
     let event = parse_event(&bytes);
     assert_eq!(event_type(&event), "error");
     assert_eq!(event["event"]["message"], "run cancelled");
+    assert_eq!(event["event"]["reason"], "cancelled");
+    assert_eq!(event["event"]["retryable"], false);
 
     loop {
         let (code, _, _) = poll_bytes(run, 4096);

@@ -212,11 +212,13 @@ async fn consume_events(
                 println!("done after {turns} turn(s): {answer}");
                 return Ok(());
             }
-            Event::Error { message } => {
+            Event::Error {
+                message, reason, ..
+            } => {
                 if streamed {
                     println!();
                 }
-                eprintln!("error: {message}");
+                eprintln!("error ({reason:?}): {message}");
                 return Ok(());
             }
         }

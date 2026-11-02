@@ -426,6 +426,7 @@ fn default_cred_denylist() -> Vec<PathBuf> {
         home.join(".ssh"),
         home.join(".aws"),
         home.join(".mako").join("mako.config.json"),
+        home.join(".mako").join("auth.json"),
     ]
 }
 

@@ -59,6 +59,8 @@ pub struct ToolOutput {
     pub content: Vec<u8>,
     pub kind: DetailKind,
     pub is_error: bool,
+    /// Machine-readable cause when `is_error` is true; `None` otherwise.
+    pub error_reason: Option<crate::event::ErrorReason>,
     /// Short, human-readable text for the CLI and event stream.
     pub summary: String,
     /// Structured metadata such as HTTP status, headers, exit code, etc.
@@ -71,6 +73,7 @@ impl ToolOutput {
             content,
             kind,
             is_error: false,
+            error_reason: None,
             summary: summary.into(),
             metadata: Value::Null,
         }
@@ -82,6 +85,7 @@ impl ToolOutput {
             content: message.as_bytes().to_vec(),
             kind,
             is_error: true,
+            error_reason: Some(crate::event::ErrorReason::ToolFailed),
             summary: message,
             metadata: Value::Null,
         }
@@ -89,6 +93,11 @@ impl ToolOutput {
 
     pub fn with_metadata(mut self, metadata: Value) -> Self {
         self.metadata = metadata;
+        self
+    }
+
+    pub fn with_error_reason(mut self, reason: crate::event::ErrorReason) -> Self {
+        self.error_reason = Some(reason);
         self
     }
 }
@@ -103,6 +112,9 @@ pub enum ToolError {
 
     #[error("tool `{tool}` timed out")]
     Timeout { tool: String },
+
+    #[error("worker unavailable for `{tool}`: {message}")]
+    WorkerUnavailable { tool: String, message: String },
 
     #[error("path is outside the workspace: {0:?}")]
     PathOutsideWorkspace(PathBuf),
@@ -128,6 +140,13 @@ impl ToolError {
 
     pub fn failed(tool: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Failed {
+            tool: tool.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn worker_unavailable(tool: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::WorkerUnavailable {
             tool: tool.into(),
             message: message.into(),
         }

@@ -176,6 +176,7 @@ impl Tool for HttpRequestTool {
             content,
             kind: DetailKind::HttpBody,
             is_error: !status.is_success(),
+            error_reason: (!status.is_success()).then_some(crate::event::ErrorReason::ToolFailed),
             summary,
             metadata: json!({
                 "url": url,
