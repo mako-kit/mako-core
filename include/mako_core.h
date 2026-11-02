@@ -99,6 +99,8 @@ enum MakoDecisionCode {
  *   "read_paths": ["/workspace"],                  // optional; defaults to workspace + system reads
  *   "write_paths": ["/workspace"],                 // optional; defaults to workspace
  *   "cred_denylist": ["/home/me/.ssh"],            // optional credential paths
+ *                                                 // default includes ~/.mako/auth.json
+ *                                                 // and ~/.mako/mako.config.json
  *   "shell_allow_network": false,                  // optional; default false
  *   "http_allow_ips": ["203.0.113.0/24"],           // optional IP/CIDR allowlist
  *   "escape_hatch_tools": ["shell"],               // optional; always asks, skips OS sandbox
@@ -226,6 +228,28 @@ int32_t mako_task_status(MakoEngine *engine);
  * either terminal event means the background run terminated abnormally. Such
  * an engine is poisoned: destroy the run and engine, create a new engine for
  * the same taskdir, then call mako_resume().
+ *
+ * Terminal error event shape (v3 K5, additive fields; old producers may omit
+ * them and consumers must apply the defaults):
+ * {
+ *   "type": "error",
+ *   "message": "human-readable text; never contains the api key",
+ *   "reason": "internal",        // default when absent
+ *   "retryable": false,          // default when absent
+ *   "http_status": null          // default when absent
+ * }
+ *
+ * reason is one of:
+ *   missing_key / auth_failed / rate_limited / endpoint_unreachable /
+ *   model_not_found / unsupported_param / context_length_exceeded /
+ *   cancelled / timeout / worker_missing / tool_failed / internal
+ *
+ * retryable is true only for rate_limited / endpoint_unreachable / timeout.
+ * Hosts SHALL branch on reason, never on message text.
+ *
+ * action_result events carry the same machine cause when is_error is true:
+ * {"type":"action_result", ..., "is_error":true, "error_reason":"tool_failed"}
+ * error_reason is null/absent for successful actions and user rejections.
  */
 int32_t mako_poll_event(MakoRun *run,
                         uint8_t *out_buf,
