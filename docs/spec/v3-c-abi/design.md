@@ -180,3 +180,46 @@ poll: 1 POLL_OK / 2 POLL_EMPTY / 3 POLL_CLOSED / 4 POLL_BUFFER_TOO_SMALL
 ## 10. 不做
 
 同步阻塞等终态的 C 函数、语言专属高级 wrapper、流式、MCP/Skills、热重载。
+
+## 11. 结构化错误（K5）
+
+### 11.1 事件形状（additive）
+
+```json
+{"type":"error","message":"...","reason":"rate_limited","retryable":true,"http_status":429}
+{"type":"action_result","call_id":"c1","detail_ref":{},"summary":"...","is_error":true,"error_reason":"worker_missing"}
+```
+
+- 新字段全部 `#[serde(default)]`：旧 JSON 无字段 → `reason=internal`、`retryable=false`、`http_status=null`、`error_reason=null`。
+- 不新增 C 函数、不改既有函数签名；宿主仍按 `EventEnvelope` JSON 消费。
+
+### 11.2 `ErrorReason` 与 `retryable`
+
+| reason | retryable | 源头 |
+|---|---|---|
+| `rate_limited` | true | HTTP 429 |
+| `endpoint_unreachable` | true | DNS/连接/TLS 失败 |
+| `timeout` | true | model/tool/后台 run 超时 |
+| `missing_key` | false | 未配置 api key |
+| `auth_failed` | false | HTTP 401/403 |
+| `model_not_found` | false | 指向模型的 404 |
+| `unsupported_param` | false | 400 + unsupported/unknown parameter |
+| `context_length_exceeded` | false | 上下文超限 |
+| `cancelled` | false | 用户取消 |
+| `worker_missing` | false | worker 未启动/不可用 |
+| `tool_failed` | false | 工具执行失败 |
+| `internal` | false | panic/未知/协议错误 |
+
+### 11.3 分类落点
+
+- `ModelError::reason()/retryable()/http_status()`：集中把 transport/HTTP body 分类一次；engine 不重复解析文本。
+- `engine`：`LoopOutcome::Failed` 携带结构化错误；`Cancelled → cancelled`、超时 → `timeout`、其余未知 → `internal`。
+- `ToolOutput`：新增 `error_reason`；`ToolError::WorkerUnavailable` 由 confined worker 启动/通信失败产生 → `worker_missing`，其余工具失败 → `tool_failed`。
+- `message` 只为人类阅读；`reason` 是壳侧唯一机器依据。
+
+### 11.4 ABI 变更与兼容
+
+- 变更性质：只给既有 JSON 事件增加可选字段；不新增/删除 C 函数，不改函数签名、返回码数值或事件 `type`。
+- 新 core + 旧壳：旧壳按未知 JSON 字段忽略，行为不变；需要结构化错误时再升级壳。
+- 旧 core + 新壳：新壳对缺失字段应用 `serde(default)`：`reason=internal`、`retryable=false`、`http_status=null`、`error_reason=null`。此时壳侧只显示原始 `message`，并提示 core 版本过旧，不自行从文本推断原因。
+- 旧 journal：同样按默认值读取，不回写、不重写既有记录。

@@ -66,6 +66,16 @@
   - [x] 9.8 安全：grep 确认 api_key 不出现在 config_json/事件/日志
   - _需求：全部的集成验证_
 
+- [x] 10. 结构化错误（K5）
+  - [x] 10.1 `Event::Error` 增 `reason/retryable/http_status`（`serde(default)`），`ActionResult` 增 `error_reason`
+  - [x] 10.2 `ErrorReason` 固定 12 项 + `retryable()` 映射
+  - [x] 10.3 model 源头分类（HTTP/transport/缺 key/上下文/参数）并保留 message 可读
+  - [x] 10.4 engine 源头分类（cancel/timeout/unknown）
+  - [x] 10.5 tool 源头分类（`worker_missing` vs `tool_failed`）
+  - [x] 10.6 默认 cred_denylist 加 `~/.mako/auth.json`
+  - [x] 10.7 C 头事件契约 + 12 项映射单测 + 旧 JSON 兼容测试
+  - _需求：8_
+
 ---
 
 ## 实现顺序

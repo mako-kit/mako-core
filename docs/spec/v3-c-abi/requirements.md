@@ -116,6 +116,22 @@ core 先定义**语言无关的 Host Protocol**，C ABI 只是它的一种绑定
 2. SHALL 产出一份 C 头（手写或 cbindgen 生成，实现自选），声明全部 `mako_*` 函数与错误码枚举。
 3. Rust 直调路径（CLI 用）SHALL 不受影响：C ABI 是增量，lib.rs 既有导出不动。
 
+## 需求 8：结构化错误（K5，宿主零文本推断）
+
+**用户故事**：作为宿主，我要直接拿到机器可读的错误原因与是否可重试，不靠猜 message 文本。
+
+验收标准：
+1. `Event::Error` SHALL 增加 `reason: ErrorReason`、`retryable: bool`、`http_status: Option<u16>`；三字段均 `#[serde(default)]`，旧事件/journal JSON 缺字段时 SHALL 仍可反序列化，`reason` 默认 `internal`、`retryable` 默认 false、`http_status` 默认 null。
+2. `Event::ActionResult` SHALL 增加 `error_reason: Option<ErrorReason>`；仅 `is_error=true` 时有语义，`serde(default)` 保证旧 JSON 可读。
+3. `ErrorReason` SHALL 是固定 12 项枚举，序列化为 snake_case：`missing_key / auth_failed / rate_limited / endpoint_unreachable / model_not_found / unsupported_param / context_length_exceeded / cancelled / timeout / worker_missing / tool_failed / internal`。
+4. `retryable` SHALL 由 core 在源头判定：`rate_limited / endpoint_unreachable / timeout` 为 true，其余为 false。宿主 SHALL NOT 自行按 message 或 reason 重算重试策略。
+5. 分类 SHALL 发生在错误产生处（model client / engine / confined worker），不靠宿主或壳侧正则：
+   - model：401/403 → `auth_failed`；429 → `rate_limited`；指向模型的 404 → `model_not_found`；400 且响应含 unsupported/unknown parameter → `unsupported_param`；上下文超限 → `context_length_exceeded`；DNS/连接/TLS → `endpoint_unreachable`；超时 → `timeout`；缺 key → `missing_key`。
+   - engine：用户取消 → `cancelled`；模型/后台 run 超时 → `timeout`；panic/未知 → `internal`。
+   - tools：工具自身执行失败 → `tool_failed`；worker 未启动/不可用 → `worker_missing`。
+6. `reason` 只承载机器语义；`message` 保持人类可读，且 SHALL NOT 包含 api_key。
+7. 默认 `cred_denylist` SHALL 包含 `~/.mako/auth.json`（与 `~/.mako/mako.config.json` 同级保护）。
+
 ## 硬约束（review 卡点）
 
 - **零 runtime 改动**：engine/taskmemo/tools 推进语义不变；C ABI 只转发已有 API。
@@ -135,3 +151,4 @@ core 先定义**语言无关的 Host Protocol**，C ABI 只是它的一种绑定
 - [ ] 导出/导入经 C ABI 等价于 Rust 直调。
 - [ ] 产物：cdylib + 头文件生成；CLI 的 Rust 直调不回归（既有 85+ 测试全绿）。
 - [ ] 安全：全链路 grep 确认 api_key 不出现在 config_json/事件/日志。
+- [x] 错误结构化：12 项 reason 各有映射单测；retryable/http_status 正确；旧 JSON 缺字段可读；取消/tool 失败/worker 不可用路径各自命中 reason。
