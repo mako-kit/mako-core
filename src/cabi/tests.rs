@@ -1098,6 +1098,7 @@ fn submit_continue_and_resume_use_the_core_entry_points() {
             goal: "resume me".into(),
             images: Vec::new(),
             run_number: 1,
+            run_options: None,
         })
         .unwrap();
         line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
@@ -1350,6 +1351,7 @@ fn image_running_taskdir(taskdir: &std::path::Path) -> crate::taskmemo::envelope
             detail: image,
         }],
         run_number: 1,
+        run_options: None,
     })
     .unwrap();
     line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
@@ -1706,6 +1708,151 @@ fn image_frame(records: &[(u8, &str, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(data);
     }
     out
+}
+
+#[test]
+fn run_options_cabi_supports_images_adjacent_runs_and_preflight_rejection() {
+    let temp = TempDir::new().unwrap();
+    let taskdir = temp.path().join("task");
+    let (base_url, requests, server) = local_stream_server(2);
+    let config = json!({
+        "taskdir": taskdir.to_string_lossy(),
+        "base_url": base_url,
+        "model": "engine-default",
+        "image_support": true,
+        "reasoning_effort_support": "supported",
+        "builtin_tools": false
+    })
+    .to_string();
+    let key = b"run-options-key";
+    let mut engine = ptr::null_mut();
+    assert_eq!(
+        mako_engine_create_with_api_key(
+            config.as_ptr(),
+            config.len(),
+            key.as_ptr(),
+            key.len(),
+            &mut engine,
+        ),
+        MAKO_OK
+    );
+
+    let image = image_frame(&[(1, "image/png", b"aGVsbG8=")]);
+    let first_options = br#"{"model":"run-model-a","reasoning_effort":"low"}"#;
+    let mut run = ptr::null_mut();
+    assert_eq!(
+        mako_submit_input_with_options(
+            engine,
+            b"look".as_ptr(),
+            4,
+            image.as_ptr(),
+            image.len(),
+            first_options.as_ptr(),
+            first_options.len(),
+            &mut run,
+        ),
+        MAKO_OK
+    );
+    drain_until_closed(run);
+    mako_run_destroy(run);
+
+    let second_options = br#"{"model":"run-model-b","reasoning_effort":"high"}"#;
+    run = ptr::null_mut();
+    assert_eq!(
+        mako_continue_task_input_with_options(
+            engine,
+            b"again".as_ptr(),
+            5,
+            ptr::null(),
+            0,
+            second_options.as_ptr(),
+            second_options.len(),
+            &mut run,
+        ),
+        MAKO_OK
+    );
+    drain_until_closed(run);
+    mako_run_destroy(run);
+    mako_engine_destroy(engine);
+    server.join().unwrap();
+
+    let captured: Vec<_> = requests.try_iter().collect();
+    assert_eq!(captured.len(), 2);
+    let bodies: Vec<Value> = captured
+        .iter()
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert_eq!(bodies[0]["model"], "run-model-a");
+    assert_eq!(bodies[0]["reasoning_effort"], "low");
+    assert_eq!(bodies[0]["messages"][1]["content"][1]["type"], "image_url");
+    assert_eq!(bodies[1]["model"], "run-model-b");
+    assert_eq!(bodies[1]["reasoning_effort"], "high");
+
+    let entries = FsTaskLine::new(&taskdir).unwrap().replay().unwrap();
+    let options: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            TaskEvent::RunStarted { run_options, .. } => run_options.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(options[0].model.as_deref(), Some("run-model-a"));
+    assert_eq!(options[0].reasoning_request, crate::ReasoningRequest::Low);
+    assert_eq!(options[1].model.as_deref(), Some("run-model-b"));
+    assert_eq!(options[1].reasoning_request, crate::ReasoningRequest::High);
+
+    let unsupported_config = json!({
+        "taskdir": temp.path().join("unsupported").to_string_lossy(),
+        "base_url": "http://127.0.0.1:1/v1",
+        "model": "fake",
+        "builtin_tools": false
+    })
+    .to_string();
+    engine = ptr::null_mut();
+    assert_eq!(
+        mako_engine_create_with_api_key(
+            unsupported_config.as_ptr(),
+            unsupported_config.len(),
+            key.as_ptr(),
+            key.len(),
+            &mut engine,
+        ),
+        MAKO_OK
+    );
+    run = std::ptr::NonNull::<MakoRun>::dangling().as_ptr();
+    assert_eq!(
+        mako_submit_input_with_options(
+            engine,
+            b"go".as_ptr(),
+            2,
+            ptr::null(),
+            0,
+            br#"{"reasoning_effort":"medium"}"#.as_ptr(),
+            br#"{"reasoning_effort":"medium"}"#.len(),
+            &mut run,
+        ),
+        MAKO_ERR_INVALID_ARG
+    );
+    assert!(run.is_null());
+    assert!(read_last_error().contains("capability is unknown"));
+
+    run = std::ptr::NonNull::<MakoRun>::dangling().as_ptr();
+    assert_eq!(
+        mako_submit_input_with_options(
+            engine,
+            b"go".as_ptr(),
+            2,
+            ptr::null(),
+            0,
+            b"{bad".as_ptr(),
+            4,
+            &mut run,
+        ),
+        MAKO_ERR_INVALID_ARG
+    );
+    assert!(run.is_null());
+    assert!(read_last_error().contains("invalid run options JSON"));
+    mako_engine_destroy(engine);
 }
 
 #[test]

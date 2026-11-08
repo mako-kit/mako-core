@@ -1,6 +1,6 @@
 # mako-core 宿主工具接缝
 
-> 状态：宿主工具接缝已在 `d5f7ae3` 落地；第 9 节的“纯 core + 系统适配包”拆分已实现；第 10 节又以两个追加入口把 C ABI 扩为 25 个符号。本文不改 agent 循环，不承载 CAD/CAM、工程或设备业务。
+> 状态：宿主工具接缝已在 `d5f7ae3` 落地；第 9 节的“纯 core + 系统适配包”拆分已实现；第 10、11 节各追加两个入口，当前 C ABI 为 27 个符号。本文不承载 CAD/CAM、工程或设备业务。
 
 ## 1. 场景与范围
 
@@ -21,7 +21,7 @@ Cavo 的 Qt 宿主在本地调用 `mako-core`：同一任务支持模型流式�
 | 项目 | `d5f7ae3` 现状 | 后续拆分约束 |
 | --- | --- | --- |
 | 工具抽象 | `Tool` 提供 spec/effect/execution/async execute，`HostTool` 复用 registry 和循环 | 保留通用契约，不造第二套循环 |
-| C ABI | 25 个符号已冻结；core 不回调宿主，事件和宿主请求都只拉取 | 拆分不得改名、改签名或改变 register/poll/complete 语义 |
+| C ABI | 27 个符号已冻结；core 不回调宿主，事件和宿主请求都只拉取 | 拆分不得改名、改签名或改变 register/poll/complete 语义 |
 | 模型交互 | OpenAI-compatible client 已支持流式文本和显式图片能力 | 直接复用 |
 | 多轮与取消 | submit/continue/resume/steer/queue/cancel 已闭环，取消会传到待执行宿主请求 | 直接复用 |
 | 内置执行 | `d5f7ae3` 中 read/write/http/shell 依 effect 走进程内或 `mako-worker`；平台选择集中在 tools/sandbox | 第 9 节将其整体迁到 `mako-system-tools`；Cavo 始终关闭内置工具，外部能力走 `mako-tools` |
@@ -54,7 +54,7 @@ Qt core bridge thread
 
 ### 4.1 追加符号
 
-名称已由 `tests/abi_manifest.rs` 锁定；全部 25 个符号不得改签名、改返回值或改语义。
+名称已由 `tests/abi_manifest.rs` 锁定；全部 27 个符号不得改签名、改返回值或改语义。
 
 ```c
 int32_t mako_register_host_tools(
@@ -181,7 +181,7 @@ int32_t mako_complete_host_tool(
 
 验收以 fake host executor 完成，不依赖 Qt、真实模型、shell 或 stdio 子进程：
 
-- 25 个 C ABI 符号及已有 C ABI 测试不回归；`d5f7ae3` 的当前实现中，`builtin_tools` 缺省仍得到当前平台默认工具集。
+- 27 个 C ABI 符号及已有 C ABI 测试不回归；`d5f7ae3` 的当前实现中，`builtin_tools` 缺省仍得到当前平台默认工具集。
 - 注册 2 个 fake 工具后，模型能看到清单；重复名/坏 schema/运行后注册均原子失败。
 - `poll_host_tool -> async complete -> action_result -> 下一次模型调用` 跑通，content/summary/error 保真，BUFFER_TOO_SMALL 重试不丢请求。
 - 宿主工具等待期间 `text_delta`、普通 event poll 和 Qt 线程不被阻塞；同一任务连续 submit/continue 及图片输入不回归。
@@ -202,7 +202,7 @@ int32_t mako_complete_host_tool(
 
 ### 9.1 边界与依赖方向
 
-`mako-core` 只保留平台无关的 agent 大脑：模型循环、上下文、事件、持久化，通用 `Tool` / registry / host broker 契约，通用 timeout/cancel/result-size 限制，可注入的 allow/confirm policy，以及追加演进后冻结的 25-symbol C ABI。core 不理解参数中的 path、URL、IP、credential，也不识别 CAD/CAM/IoT 领域；宿主才是实际能力和安全边界的所有者。
+`mako-core` 只保留平台无关的 agent 大脑：模型循环、上下文、事件、持久化，通用 `Tool` / registry / host broker 契约，通用 timeout/cancel/result-size 限制，可注入的 allow/confirm policy，以及追加演进后冻结的 27-symbol C ABI。core 不理解参数中的 path、URL、IP、credential，也不识别 CAD/CAM/IoT 领域；宿主才是实际能力和安全边界的所有者。
 
 以下能力整体迁出 core：`read_file`、`write_file`、`http_request`、`shell`，OS sandbox，worker 的发现/启动/协议/执行，路径/IP/credential 专用约束，以及消费这些能力的二进制。MCP 保持 core 中的 opt-in 兼容能力，本次不重写；Cavo 本地能力继续直接使用 host broker，不经 MCP stdio。
 
@@ -292,7 +292,7 @@ cargo test -p mako-system-tools
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-`c_abi_consumer_smoke` 必须实际编译一个包含 `include/mako_core.h` 的最小 C consumer，链接/加载生成的 cdylib，并验证 25 个冻结符号可达、显式 key create 可用，以及 `builtin_tools=false -> register fake host manifest` 可用；不得依赖真实模型、外部网络、截图或录屏。该 smoke 同时覆盖 `builtin_tools=true` 和旧系统字段的明确拒绝。
+`c_abi_consumer_smoke` 必须实际编译一个包含 `include/mako_core.h` 的最小 C consumer，链接/加载生成的 cdylib，并验证 27 个冻结符号可达、显式 key create 与 run-options 入口可用，以及 `builtin_tools=false -> register fake host manifest` 可用；不得依赖真实模型、外部网络、截图或录屏。该 smoke 同时覆盖 `builtin_tools=true` 和旧系统字段的明确拒绝。
 
 依赖门禁还要确认：`mako-core` 不依赖 `mako-system-tools`，不再直接依赖 `ipnet` / `libc`，adapter 到 core 只有单向边；根 workspace 的 `default-members=["."]` 保证现有 `cargo build --release` 只构建 pure core cdylib，`cargo build -p mako-system-tools --bin mako-worker` 才显式构建 worker。外部 CLI 在其仓内另行运行现有 build/test，确保只切换 adapter import 和配置。未在 iOS/Android target 上实际编译前，不宣称支持这些平台。
 
@@ -319,4 +319,47 @@ int32_t mako_load_with_api_key(
 
 key 只属于 model transport：不得写入 config、prompt、事件、日志、工具请求/结果、TaskMemo/export 或诊断。`OpenAiClient` 的 `Debug` 固定显示 `[REDACTED]`，流式与非流式路径在 provider body、协议或 transport 错误离开 client 前按当前 engine 的完整 key 做精确替换。这里不承诺内存零化。
 
-验收只使用 loopback fake model endpoint：并发 create/load 两个 engine 后核对各自 Authorization header，修改调用方原 key buffer 后仍保持正确；同时核对 request body、事件和 export 不含 key。header、manifest 与 C consumer 必须精确包含 25 个符号，C consumer 至少实际调用一次显式-key create；不调用真实或付费模型服务。
+验收只使用 loopback fake model endpoint：并发 create/load 两个 engine 后核对各自 Authorization header，修改调用方原 key buffer 后仍保持正确；同时核对 request body、事件和 export 不含 key。显式凭证提交完成时 ABI 为 25 个符号；第 11 节追加后全局 manifest 为 27 个。C consumer 至少实际调用一次显式-key create；不调用真实或付费模型服务。
+
+## 11. Per-run model 与 reasoning effort
+
+### 11.1 最小 API 与兼容边界
+
+Rust core 增加 `RunOptions { model: Option<String>, reasoning_effort: Option<ReasoningEffort> }`，其中 effort 只接受 `auto / low / medium / high`。`submit_input_with_options` / `continue_task_input_with_options` 是主入口；纯文本调用可传空 images。旧 Rust 与 C 入口继续调用同一实现的默认 options，行为不变。C ABI 只追加两个图文统一入口，因此总数从 25 增到 27：
+
+```c
+int32_t mako_submit_input_with_options(
+    MakoEngine *engine,
+    const uint8_t *goal, size_t goal_len,
+    const uint8_t *images, size_t images_len,
+    const uint8_t *options_json, size_t options_len,
+    MakoRun **out_run);
+
+int32_t mako_continue_task_input_with_options(
+    MakoEngine *engine,
+    const uint8_t *goal, size_t goal_len,
+    const uint8_t *images, size_t images_len,
+    const uint8_t *options_json, size_t options_len,
+    MakoRun **out_run);
+```
+
+`options_json` 是 `{"model":"...","reasoning_effort":"auto|low|medium|high"}`，两个字段均可省略，未知字段、空白 model 或未知 effort 返回 `MAKO_ERR_INVALID_ARG` 并保持 `out_run=NULL`。options 不能改 `base_url`、provider 或 API key；跨 provider 必须创建合适的新 engine。模型目录、`GET /models` 与列表 UI 仍归宿主，不进入 core。
+
+### 11.2 冻结、持久化与模型抽象
+
+每次新 run 在占有 active-run 槽后原子解析并由 `ModelClient::resolve_run_options` 解析成 `ResolvedRunOptions`，随后先写入 `RunStarted.run_options` 再启动模型循环。记录包含实际 model、请求的 effort 以及实际 request 语义；`auto` 解析为 `reasoning_request=omitted`，表示请求体不发送该字段、由 provider 使用默认值，绝不声称知道 provider 内部实际推理计算。一个 run 的所有 turn、流式请求、流失败后的非流式 retry 都只引用这一份不可变值。活动 run 不接受切换；下一个 run 才能选另一组值。
+
+export/load 保留该记录，resume 先让当前 adapter 重新验证记录的值，再原样使用，不能用当前默认覆盖。旧 journal 缺 `run_options` 时才明确回退到当前 engine/model client 的默认值。内存 queue 存放入队时已经解析的 options，后续 UI 状态或调用方对象变化不会改变它；旧 enqueue ABI 没有 options，继续快照 engine 默认值。
+
+`ModelClient` 保留既有 `chat` / `chat_stream` 必需面，并以有默认实现的 `resolve_run_options`、`chat_with_options`、`chat_stream_with_options` 扩展，所以旧自定义 client 不需改代码即可继续使用默认模型；它若收到显式 model/effort 会在请求前明确报 unsupported，而不是静默忽略。OpenAI-compatible adapter 支持 per-run model，并要求宿主通过 engine config 的 `reasoning_effort_support=unknown|supported|unsupported` 声明 effort 能力：默认 unknown 与明确 unsupported 都在请求前拒绝 low/medium/high；只有 supported 才发送字段。provider 自身返回 unsupported 时继续映射现有 `unsupported_param` 运行错误，不静默删参或降级重试。
+
+### 11.3 相关验收
+
+只使用 fake model client 与 loopback fake provider，不付费调用、不截图、不重复无关全量测试：
+
+- 相邻 run 使用不同 model/effort，且同一 run 的 stream、nonstream fallback、所有 turn 完全一致；
+- 图文与 options 同时传入，request body 的 model/reasoning/image 均正确；
+- RunStarted、export/load/resume 保留解析值，旧 journal 缺字段按 legacy 默认读取；
+- unknown/unsupported 在 transport 前明确失败，provider 拒绝映射 `unsupported_param`；
+- queue 在入队时快照解析后的选择；
+- 旧 Rust trait 实现、旧 C ABI 与旧 journal 不回归；header、manifest 和 C consumer 精确覆盖 27 个符号。

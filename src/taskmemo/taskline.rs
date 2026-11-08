@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::event::{Decision, RunStatus};
+use crate::model::ResolvedRunOptions;
 use crate::taskmemo::detailbook::DetailRef;
 use crate::taskmemo::types::{ImageSource, ToolCall};
 
@@ -34,6 +35,8 @@ pub enum TaskEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageSource>,
         run_number: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_options: Option<ResolvedRunOptions>,
     },
     TurnStarted {
         turn_id: u32,
@@ -437,6 +440,7 @@ mod tests {
                 goal: "fix it".into(),
                 images: Vec::new(),
                 run_number: 1,
+                run_options: None,
             })
             .unwrap();
         let second = line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
@@ -471,6 +475,7 @@ mod tests {
             goal: "edit files".into(),
             images: Vec::new(),
             run_number: 1,
+            run_options: None,
         })
         .unwrap();
         line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
@@ -508,6 +513,7 @@ mod tests {
             goal: "finish".into(),
             images: Vec::new(),
             run_number: 1,
+            run_options: None,
         })
         .unwrap();
         line.append(TaskEvent::FinalAnswer {
@@ -534,6 +540,7 @@ mod tests {
             goal: "stop".into(),
             images: Vec::new(),
             run_number: 1,
+            run_options: None,
         })
         .unwrap();
         line.append(TaskEvent::RunFinished {

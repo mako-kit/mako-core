@@ -378,6 +378,7 @@ mod tests {
             goal: "read".into(),
             images: Vec::new(),
             run_number: 1,
+            run_options: None,
         })
         .unwrap();
         line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
@@ -627,6 +628,7 @@ mod tests {
                 detail: image.clone(),
             }],
             run_number: 1,
+            run_options: None,
         })
         .unwrap();
         line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();

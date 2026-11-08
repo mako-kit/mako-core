@@ -17,7 +17,7 @@
   `mako_poll_host_tool()` 单独拉取。
 - 除 `mako_last_error()` 外所有函数不 panic 穿越 FFI：panic 转 `MAKO_ERR_PANIC` 并写 last_error。
 
-## 2. 符号表（25 个，v3 冻结 + v6/v8/host-tools/explicit-key 增量）
+## 2. 符号表（27 个，v3 冻结 + v6/v8/host-tools/explicit-key/run-options 增量）
 
 | # | 符号 | 签名 | 归属 |
 |---|------|------|------|
@@ -46,6 +46,8 @@
 | 23 | `mako_complete_host_tool` | `int32_t(MakoEngine*, const uint8_t*, size_t, const uint8_t*, size_t)` | host-tools |
 | 24 | `mako_engine_create_with_api_key` | `int32_t(const uint8_t*, size_t, const uint8_t*, size_t, MakoEngine**)` | explicit-key |
 | 25 | `mako_load_with_api_key` | `int32_t(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, MakoEngine**)` | explicit-key |
+| 26 | `mako_submit_input_with_options` | `int32_t(MakoEngine*, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, MakoRun**)` | run-options |
+| 27 | `mako_continue_task_input_with_options` | 同上 | run-options |
 
 缓冲区约定（poll / export / queue_snapshot / last_error）：缓冲区过小 → 不拷字节、
 `*out_len` 写所需长度、返回 BUFFER_TOO_SMALL；允许 `buf = NULL, cap = 0` 做长度查询。
@@ -83,6 +85,9 @@
 - 未知字段被忽略（前向兼容）；已定义字段的类型与语义不可变。
 - 图片输入二进制帧（`u32` 数量 + 逐项 `u8` kind / `u16` mime / `u32` data 长度前缀）冻结；
   上限 16 张、单张 8 MiB、合计 32 MiB。
+- run-options 两个入口复用同一图片帧；options JSON 只允许可选 `model` 与
+  `reasoning_effort=auto|low|medium|high`。解析后的 model、请求 effort 与实际 request
+  语义按 run 冻结并写入 TaskMemo；旧日志缺字段时回退当前 engine 默认。
 - 宿主传入的图片路径和访问策略由宿主负责；pure core 不解析 path。
 - 为避免旧调用静默失去能力，`builtin_tools` 缺省仍解码为 `true`，但 pure core 对显式或
   缺省的 `true` 返回 `MAKO_ERR_INVALID_ARG`；宿主必须显式设为 `false` 并注册能力。

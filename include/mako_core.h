@@ -17,7 +17,9 @@ extern "C" {
  * "stream_reset") that flows through the unchanged mako_poll_event.
  * v8 adds mako_submit_input / mako_continue_task_input for image input; the
  * v3 text entry points above are unchanged.
- * host-tools adds three functions below; every earlier symbol is unchanged.
+ * host-tools adds three functions, explicit-key adds two engine constructors,
+ * and run-options adds two image-capable run entry points below. Every earlier
+ * symbol is unchanged.
  *
  * Threading and ownership:
  * - All calls using the same MakoEngine or MakoRun handle, and the matching
@@ -92,9 +94,11 @@ enum MakoDecisionCode {
  *   "decision_timeout_ms": 300000,                // optional, > 0
  *   "base_url": "https://api.openai.com/v1",      // optional
  *   "model": "gpt-4o-mini",                       // optional
- *   "image_support": false                        // optional; set true before
+ *   "image_support": false,                       // optional; set true before
  *                                                 // resuming a journaled task
  *                                                 // whose history contains images
+ *   "reasoning_effort_support": "unknown",        // unknown | supported |
+ *                                                 // unsupported; host-declared
  *   "approval_mode": "on-request",                // read-only | on-request | full-access
  *   "allowed_tools": ["mako__project__check"],      // optional; empty means all
  *   "mcp_servers": [{                              // optional external MCP servers
@@ -238,6 +242,40 @@ int32_t mako_continue_task_input(MakoEngine *engine,
                                  const uint8_t *images,
                                  size_t images_len,
                                  MakoRun **out_run);
+
+/*
+ * Start the first run with images plus immutable per-run model options.
+ * `images` uses the same frame and limits as mako_submit_input(). options_json
+ * is a UTF-8 object copied during the call:
+ *
+ *   {"model":"gpt-example","reasoning_effort":"auto|low|medium|high"}
+ *
+ * Both fields are optional. model overrides only the model name; endpoint and
+ * credentials remain engine-scoped. auto omits the provider request field and
+ * therefore uses the provider's default semantics. low/medium/high require
+ * config.reasoning_effort_support="supported"; unknown or unsupported fails
+ * before a run is journaled. The resolved model, requested effort, and actual
+ * request semantics are frozen for every turn/retry and persisted in TaskMemo.
+ * On failure, writes NULL to *out_run.
+ */
+int32_t mako_submit_input_with_options(MakoEngine *engine,
+                                       const uint8_t *goal,
+                                       size_t goal_len,
+                                       const uint8_t *images,
+                                       size_t images_len,
+                                       const uint8_t *options_json,
+                                       size_t options_len,
+                                       MakoRun **out_run);
+
+/* Continue a completed task with the same options contract as above. */
+int32_t mako_continue_task_input_with_options(MakoEngine *engine,
+                                              const uint8_t *goal,
+                                              size_t goal_len,
+                                              const uint8_t *images,
+                                              size_t images_len,
+                                              const uint8_t *options_json,
+                                              size_t options_len,
+                                              MakoRun **out_run);
 
 /*
  * Resume the single unfinished run in the task journal. This function takes no

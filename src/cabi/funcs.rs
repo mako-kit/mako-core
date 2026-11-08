@@ -11,8 +11,9 @@ use tokio::sync::mpsc::error::TryRecvError;
 use crate::taskmemo::TaskInput;
 use crate::{
     assemble_with, ApprovalMode, AssembledCapabilities, CapabilitySpec, Decision, Engine,
-    EngineConfig, HostToolPoll, McpConnector, McpServerSpec, ModelClient, OpenAiClient, RunStatus,
-    SimpleToolPolicy, StdioConnector, ToolEffect, ToolPolicy, ToolRegistry,
+    EngineConfig, HostToolPoll, McpConnector, McpServerSpec, ModelClient, OpenAiClient,
+    ReasoningEffortSupport, RunOptions, RunStatus, SimpleToolPolicy, StdioConnector, ToolEffect,
+    ToolPolicy, ToolRegistry,
 };
 
 use super::errors::*;
@@ -49,6 +50,8 @@ pub(super) struct CabiConfig {
     model: String,
     #[serde(default)]
     image_support: bool,
+    #[serde(default)]
+    reasoning_effort_support: Option<String>,
     #[serde(default)]
     approval_mode: Option<String>,
     #[serde(default)]
@@ -134,6 +137,21 @@ pub(super) fn parse_config(raw: &str) -> CabiResult<CabiConfig> {
         ));
     }
     Ok(config)
+}
+
+fn parse_run_options(raw: &str) -> CabiResult<RunOptions> {
+    let options: RunOptions = serde_json::from_str(raw)
+        .map_err(|err| CabiError::invalid(format!("invalid run options JSON: {err}")))?;
+    if options
+        .model
+        .as_ref()
+        .is_some_and(|model| model.trim().is_empty())
+    {
+        return Err(CabiError::invalid(
+            "run options model must not be empty or whitespace-only",
+        ));
+    }
+    Ok(options)
 }
 
 fn reject_legacy_system_config(config: &CabiConfig) -> CabiResult<()> {
@@ -294,8 +312,19 @@ fn build_parts(
         engine_config.decision_timeout = Duration::from_millis(timeout_ms);
     }
 
+    let reasoning_effort_support = match config.reasoning_effort_support.as_deref() {
+        None | Some("unknown") => ReasoningEffortSupport::Unknown,
+        Some("supported") => ReasoningEffortSupport::Supported,
+        Some("unsupported") => ReasoningEffortSupport::Unsupported,
+        Some(value) => {
+            return Err(CabiError::invalid(format!(
+                "config.reasoning_effort_support must be unknown, supported, or unsupported, got `{value}`"
+            )))
+        }
+    };
     let client = OpenAiClient::new(config.base_url.clone(), api_key, config.model.clone())
         .with_image_support(config.image_support)
+        .with_reasoning_effort_support(reasoning_effort_support)
         .with_timeout(engine_config.model_timeout);
     let model: Arc<dyn ModelClient> = Arc::new(client);
     let tools = ToolRegistry::new();
@@ -556,6 +585,7 @@ fn input_run(
     engine: *mut MakoEngine,
     goal: String,
     images_bytes: &[u8],
+    options: RunOptions,
     continue_task: bool,
     out_run: *mut *mut MakoRun,
 ) -> CabiResult<()> {
@@ -575,9 +605,15 @@ fn input_run(
     let (handle, events) = rt
         .block_on(async {
             if continue_task {
-                engine.engine.continue_task_input(input).await
+                engine
+                    .engine
+                    .continue_task_input_with_options(input, options)
+                    .await
             } else {
-                engine.engine.submit_input(input).await
+                engine
+                    .engine
+                    .submit_input_with_options(input, options)
+                    .await
             }
         })
         .map_err(CabiError::from_engine)?;
@@ -1151,8 +1187,9 @@ pub extern "C" fn mako_submit_input(
     ffi_guard(|| {
         result_to_code(init_out_run(out_run).and_then(|()| {
             read_utf8(goal_ptr, goal_len).and_then(|goal| {
-                read_bytes(images_ptr, images_len)
-                    .and_then(|images| input_run(engine, goal, &images, false, out_run))
+                read_bytes(images_ptr, images_len).and_then(|images| {
+                    input_run(engine, goal, &images, RunOptions::default(), false, out_run)
+                })
             })
         }))
     })
@@ -1170,8 +1207,61 @@ pub extern "C" fn mako_continue_task_input(
     ffi_guard(|| {
         result_to_code(init_out_run(out_run).and_then(|()| {
             read_utf8(goal_ptr, goal_len).and_then(|goal| {
-                read_bytes(images_ptr, images_len)
-                    .and_then(|images| input_run(engine, goal, &images, true, out_run))
+                read_bytes(images_ptr, images_len).and_then(|images| {
+                    input_run(engine, goal, &images, RunOptions::default(), true, out_run)
+                })
+            })
+        }))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mako_submit_input_with_options(
+    engine: *mut MakoEngine,
+    goal_ptr: *const u8,
+    goal_len: usize,
+    images_ptr: *const u8,
+    images_len: usize,
+    options_ptr: *const u8,
+    options_len: usize,
+    out_run: *mut *mut MakoRun,
+) -> i32 {
+    ffi_guard(|| {
+        result_to_code(init_out_run(out_run).and_then(|()| {
+            read_utf8(goal_ptr, goal_len).and_then(|goal| {
+                read_bytes(images_ptr, images_len).and_then(|images| {
+                    read_utf8(options_ptr, options_len).and_then(|options| {
+                        parse_run_options(&options).and_then(|options| {
+                            input_run(engine, goal, &images, options, false, out_run)
+                        })
+                    })
+                })
+            })
+        }))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mako_continue_task_input_with_options(
+    engine: *mut MakoEngine,
+    goal_ptr: *const u8,
+    goal_len: usize,
+    images_ptr: *const u8,
+    images_len: usize,
+    options_ptr: *const u8,
+    options_len: usize,
+    out_run: *mut *mut MakoRun,
+) -> i32 {
+    ffi_guard(|| {
+        result_to_code(init_out_run(out_run).and_then(|()| {
+            read_utf8(goal_ptr, goal_len).and_then(|goal| {
+                read_bytes(images_ptr, images_len).and_then(|images| {
+                    read_utf8(options_ptr, options_len).and_then(|options| {
+                        parse_run_options(&options).and_then(|options| {
+                            input_run(engine, goal, &images, options, true, out_run)
+                        })
+                    })
+                })
             })
         }))
     })

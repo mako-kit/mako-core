@@ -100,6 +100,46 @@ pub struct ModelReply {
     pub tool_calls: Vec<ToolCall>,
 }
 
+/// Host-requested model settings for one run. Endpoint and credentials remain
+/// properties of the engine's model client and cannot be overridden here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
+/// The actual provider request semantics chosen for a run. `Omitted` means no
+/// reasoning-effort field is sent and the provider applies its own default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningRequest {
+    Omitted,
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedRunOptions {
+    /// `None` means the client has an opaque default model name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub requested_reasoning_effort: ReasoningEffort,
+    pub reasoning_request: ReasoningRequest,
+}
+
 impl ModelReply {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
@@ -136,6 +176,9 @@ pub enum ModelError {
     #[error("model client does not support image input")]
     UnsupportedImages,
 
+    #[error("unsupported model parameter: {0}")]
+    UnsupportedParameter(String),
+
     #[error("image was not resolved before reaching the model client")]
     UnresolvedImage,
 
@@ -150,6 +193,7 @@ impl ModelError {
             Self::Timeout => ErrorReason::Timeout,
             Self::Http { status, body } => classify_http(*status, body),
             Self::Request(message) => classify_transport(message),
+            Self::UnsupportedParameter(_) => ErrorReason::UnsupportedParam,
             Self::Protocol(_)
             | Self::UnsupportedImages
             | Self::UnresolvedImage
@@ -227,6 +271,59 @@ pub trait ModelClient: Send + Sync {
         tools: &[ToolSpec],
     ) -> Result<ModelReply, ModelError>;
 
+    /// Resolve and validate requested run settings before the run is appended
+    /// to the journal. Existing clients accept only their opaque defaults;
+    /// clients that support overrides must opt in explicitly.
+    fn resolve_run_options(&self, options: &RunOptions) -> Result<ResolvedRunOptions, ModelError> {
+        if options.model.is_some() {
+            return Err(ModelError::UnsupportedParameter(
+                "model override is not supported by this model client".into(),
+            ));
+        }
+        let effort = options.reasoning_effort.unwrap_or(ReasoningEffort::Auto);
+        if effort != ReasoningEffort::Auto {
+            return Err(ModelError::UnsupportedParameter(
+                "reasoning_effort is not supported by this model client".into(),
+            ));
+        }
+        Ok(ResolvedRunOptions {
+            model: None,
+            requested_reasoning_effort: effort,
+            reasoning_request: ReasoningRequest::Omitted,
+        })
+    }
+
+    /// Revalidate persisted settings on resume without replacing them with
+    /// current defaults. This catches incompatible adapters and inconsistent
+    /// journal values before transport.
+    fn validate_resolved_run_options(
+        &self,
+        options: &ResolvedRunOptions,
+    ) -> Result<(), ModelError> {
+        let resolved = self.resolve_run_options(&RunOptions {
+            model: options.model.clone(),
+            reasoning_effort: Some(options.requested_reasoning_effort),
+        })?;
+        if resolved != *options {
+            return Err(ModelError::UnsupportedParameter(
+                "persisted run options are incompatible with this model client".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Options-aware request entry point used by the engine. The default is
+    /// compatible with existing clients because non-default options are
+    /// rejected by `resolve_run_options` before this method can be called.
+    async fn chat_with_options(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        _options: &ResolvedRunOptions,
+    ) -> Result<ModelReply, ModelError> {
+        self.chat(messages, tools).await
+    }
+
     /// Streaming variant: push text deltas to `sink` as they arrive and return
     /// the fully accumulated reply (text + tool_calls) once the stream ends.
     ///
@@ -249,6 +346,16 @@ pub trait ModelClient: Send + Sync {
             }
         }
         Ok(reply)
+    }
+
+    async fn chat_stream_with_options(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        sink: &mut dyn DeltaSink,
+        _options: &ResolvedRunOptions,
+    ) -> Result<ModelReply, ModelError> {
+        self.chat_stream(messages, tools, sink).await
     }
 
     /// Whether this client supports true incremental streaming. When false the

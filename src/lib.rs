@@ -21,7 +21,11 @@ pub use engine::{
     MAX_INLINE_BYTES,
 };
 pub use event::{Decision, ErrorReason, Event, EventEnvelope, RunStatus};
-pub use model::{openai::OpenAiClient, Message, ModelClient, ModelError, ModelReply};
+pub use model::{
+    openai::{OpenAiClient, ReasoningEffortSupport},
+    Message, ModelClient, ModelError, ModelReply, ReasoningEffort, ReasoningRequest,
+    ResolvedRunOptions, RunOptions,
+};
 pub use taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 pub use taskmemo::envelope::{
     export_taskmemo, load_taskmemo, BlobEntry, Envelope, EnvelopeError, LoadedTaskMemo,

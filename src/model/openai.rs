@@ -7,7 +7,8 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::model::{
-    ContentBlock, ImageSource, Message, ModelClient, ModelError, ModelReply, ToolCall,
+    ContentBlock, ImageSource, Message, ModelClient, ModelError, ModelReply, ReasoningEffort,
+    ReasoningRequest, ResolvedRunOptions, RunOptions, ToolCall,
 };
 use crate::tools::ToolSpec;
 
@@ -19,6 +20,15 @@ pub struct OpenAiClient {
     model: String,
     timeout: Duration,
     image_support: bool,
+    reasoning_effort_support: ReasoningEffortSupport,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReasoningEffortSupport {
+    #[default]
+    Unknown,
+    Supported,
+    Unsupported,
 }
 
 impl fmt::Debug for OpenAiClient {
@@ -30,6 +40,7 @@ impl fmt::Debug for OpenAiClient {
             .field("model", &self.model)
             .field("timeout", &self.timeout)
             .field("image_support", &self.image_support)
+            .field("reasoning_effort_support", &self.reasoning_effort_support)
             .finish()
     }
 }
@@ -47,6 +58,7 @@ impl OpenAiClient {
             model: model.into(),
             timeout: Duration::from_secs(120),
             image_support: false,
+            reasoning_effort_support: ReasoningEffortSupport::Unknown,
         }
     }
 
@@ -59,6 +71,11 @@ impl OpenAiClient {
     /// text-only model is never surprised by image blocks.
     pub fn with_image_support(mut self, enabled: bool) -> Self {
         self.image_support = enabled;
+        self
+    }
+
+    pub fn with_reasoning_effort_support(mut self, support: ReasoningEffortSupport) -> Self {
+        self.reasoning_effort_support = support;
         self
     }
 
@@ -121,6 +138,7 @@ impl OpenAiClient {
         messages: &[Message],
         tools: &[ToolSpec],
         stream: bool,
+        options: &ResolvedRunOptions,
     ) -> Result<Value, ModelError> {
         let messages = messages
             .iter()
@@ -128,9 +146,21 @@ impl OpenAiClient {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut body = Map::new();
-        body.insert("model".into(), Value::String(self.model.clone()));
+        body.insert(
+            "model".into(),
+            Value::String(options.model.clone().unwrap_or_else(|| self.model.clone())),
+        );
         body.insert("messages".into(), Value::Array(messages));
         body.insert("stream".into(), Value::Bool(stream));
+        let effort = match options.reasoning_request {
+            ReasoningRequest::Omitted => None,
+            ReasoningRequest::Low => Some("low"),
+            ReasoningRequest::Medium => Some("medium"),
+            ReasoningRequest::High => Some("high"),
+        };
+        if let Some(effort) = effort {
+            body.insert("reasoning_effort".into(), Value::String(effort.into()));
+        }
         if !tools.is_empty() {
             body.insert(
                 "tools".into(),
@@ -236,10 +266,59 @@ impl ModelClient for OpenAiClient {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<ModelReply, ModelError> {
+        let options = self.resolve_run_options(&RunOptions::default())?;
+        self.chat_with_options(messages, tools, &options).await
+    }
+
+    fn resolve_run_options(&self, options: &RunOptions) -> Result<ResolvedRunOptions, ModelError> {
+        let model = options.model.as_deref().unwrap_or(&self.model);
+        if model.trim().is_empty() {
+            return Err(ModelError::UnsupportedParameter(
+                "model must not be empty or whitespace-only".into(),
+            ));
+        }
+        let requested = options.reasoning_effort.unwrap_or(ReasoningEffort::Auto);
+        let reasoning_request = match requested {
+            ReasoningEffort::Auto => ReasoningRequest::Omitted,
+            ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => {
+                match self.reasoning_effort_support {
+                    ReasoningEffortSupport::Supported => match requested {
+                        ReasoningEffort::Low => ReasoningRequest::Low,
+                        ReasoningEffort::Medium => ReasoningRequest::Medium,
+                        ReasoningEffort::High => ReasoningRequest::High,
+                        ReasoningEffort::Auto => unreachable!(),
+                    },
+                    ReasoningEffortSupport::Unsupported => {
+                        return Err(ModelError::UnsupportedParameter(
+                            "reasoning_effort is declared unsupported by this provider".into(),
+                        ));
+                    }
+                    ReasoningEffortSupport::Unknown => {
+                        return Err(ModelError::UnsupportedParameter(
+                            "reasoning_effort capability is unknown; the host must declare support"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        };
+        Ok(ResolvedRunOptions {
+            model: Some(model.to_owned()),
+            requested_reasoning_effort: requested,
+            reasoning_request,
+        })
+    }
+
+    async fn chat_with_options(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        options: &ResolvedRunOptions,
+    ) -> Result<ModelReply, ModelError> {
         if self.api_key.is_empty() {
             return Err(ModelError::MissingKey);
         }
-        let body = self.build_body(messages, tools, false)?;
+        let body = self.build_body(messages, tools, false, options)?;
 
         let request = self
             .authorized(self.client.post(self.endpoint()).timeout(self.timeout))
@@ -299,12 +378,24 @@ impl ModelClient for OpenAiClient {
         tools: &[ToolSpec],
         sink: &mut dyn crate::model::DeltaSink,
     ) -> Result<ModelReply, ModelError> {
+        let options = self.resolve_run_options(&RunOptions::default())?;
+        self.chat_stream_with_options(messages, tools, sink, &options)
+            .await
+    }
+
+    async fn chat_stream_with_options(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        sink: &mut dyn crate::model::DeltaSink,
+        options: &ResolvedRunOptions,
+    ) -> Result<ModelReply, ModelError> {
         use futures_util::StreamExt as _;
 
         if self.api_key.is_empty() {
             return Err(ModelError::MissingKey);
         }
-        let body = self.build_body(messages, tools, true)?;
+        let body = self.build_body(messages, tools, true, options)?;
         let request = self
             .authorized(self.client.post(self.endpoint()).timeout(self.timeout))
             .json(&body);
@@ -608,9 +699,14 @@ mod tests {
         }
     }
 
-    fn error_server(body: &str, request_count: usize) -> (String, thread::JoinHandle<()>) {
+    fn error_server(
+        status: &str,
+        body: &str,
+        request_count: usize,
+    ) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let status = status.to_owned();
         let body = body.to_owned();
         let handle = thread::spawn(move || {
             for _ in 0..request_count {
@@ -618,7 +714,7 @@ mod tests {
                 let mut request = [0u8; 8192];
                 let _ = stream.read(&mut request).unwrap();
                 let response = format!(
-                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -651,9 +747,86 @@ mod tests {
     }
 
     #[test]
+    fn run_options_resolve_model_and_reasoning_request_semantics() {
+        let client = OpenAiClient::new("http://localhost", "test", "default-model")
+            .with_reasoning_effort_support(ReasoningEffortSupport::Supported);
+        let explicit = client
+            .resolve_run_options(&RunOptions {
+                model: Some("run-model".into()),
+                reasoning_effort: Some(ReasoningEffort::High),
+            })
+            .unwrap();
+        assert_eq!(explicit.model.as_deref(), Some("run-model"));
+        assert_eq!(explicit.requested_reasoning_effort, ReasoningEffort::High);
+        assert_eq!(explicit.reasoning_request, ReasoningRequest::High);
+        let body = client
+            .build_body(&[Message::user("hello")], &[], false, &explicit)
+            .unwrap();
+        assert_eq!(body["model"], "run-model");
+        assert_eq!(body["reasoning_effort"], "high");
+
+        let automatic = client.resolve_run_options(&RunOptions::default()).unwrap();
+        assert_eq!(automatic.model.as_deref(), Some("default-model"));
+        assert_eq!(automatic.requested_reasoning_effort, ReasoningEffort::Auto);
+        assert_eq!(automatic.reasoning_request, ReasoningRequest::Omitted);
+        let body = client
+            .build_body(&[Message::user("hello")], &[], true, &automatic)
+            .unwrap();
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn explicit_reasoning_requires_declared_provider_support() {
+        for support in [
+            ReasoningEffortSupport::Unknown,
+            ReasoningEffortSupport::Unsupported,
+        ] {
+            let client = OpenAiClient::new("http://localhost", "test", "fake")
+                .with_reasoning_effort_support(support);
+            let err = client
+                .resolve_run_options(&RunOptions {
+                    model: None,
+                    reasoning_effort: Some(ReasoningEffort::Low),
+                })
+                .unwrap_err();
+            assert_eq!(err.reason(), crate::event::ErrorReason::UnsupportedParam);
+        }
+    }
+
+    #[test]
+    fn provider_rejection_of_reasoning_is_structured_as_unsupported_param() {
+        let (base_url, server) = error_server(
+            "400 Bad Request",
+            "unsupported reasoning_effort parameter",
+            1,
+        );
+        let client = OpenAiClient::new(base_url, "test", "fake")
+            .with_reasoning_effort_support(ReasoningEffortSupport::Supported);
+        let options = client
+            .resolve_run_options(&RunOptions {
+                model: None,
+                reasoning_effort: Some(ReasoningEffort::Medium),
+            })
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = runtime
+            .block_on(client.chat_with_options(&[Message::user("hello")], &[], &options))
+            .unwrap_err();
+        assert_eq!(err.reason(), crate::event::ErrorReason::UnsupportedParam);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn provider_errors_redact_the_api_key_for_streaming_and_non_streaming() {
         let secret = "provider-echoed-secret";
-        let (base_url, server) = error_server(&format!("provider echoed {secret}"), 2);
+        let (base_url, server) = error_server(
+            "500 Internal Server Error",
+            &format!("provider echoed {secret}"),
+            2,
+        );
         let client = OpenAiClient::new(base_url, secret, "fake");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

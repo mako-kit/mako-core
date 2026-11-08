@@ -619,6 +619,7 @@ async fn journaled_reject_without_result_is_materialized_on_resume() {
             goal: "write".into(),
             images: Vec::new(),
             run_number: 1,
+            run_options: None,
         })
         .unwrap();
         line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
@@ -1021,6 +1022,7 @@ async fn resume_does_not_replay_a_completed_tool_call() {
             goal: "continue".into(),
             images: Vec::new(),
             run_number: 1,
+            run_options: None,
         })
         .unwrap();
         line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
@@ -1065,6 +1067,7 @@ async fn resume_executes_only_the_remaining_calls_from_a_crashed_batch() {
             goal: "continue batch".into(),
             images: Vec::new(),
             run_number: 1,
+            run_options: None,
         })
         .unwrap();
         line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
@@ -1128,6 +1131,7 @@ async fn taskmemo_can_handoff_a_running_task_to_another_model() {
         goal: "handoff".into(),
         images: Vec::new(),
         run_number: 1,
+        run_options: None,
     })
     .unwrap();
     line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
@@ -1262,6 +1266,7 @@ async fn resume_with_image(image: ImageSource) -> (tempfile::TempDir, Arc<Script
             goal: "image".into(),
             images: vec![image],
             run_number: 1,
+            run_options: None,
         })
         .unwrap();
     }
@@ -1325,6 +1330,7 @@ async fn resuming_with_a_valid_image_blob_rebuilds_the_data_url() {
                 detail: detail.clone(),
             }],
             run_number: 1,
+            run_options: None,
         })
         .unwrap();
     }

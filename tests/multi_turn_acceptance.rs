@@ -169,6 +169,7 @@ fn append_run_started(line: &mut FsTaskLine, run_number: u32, goal: &str) {
         goal: goal.into(),
         images: Vec::new(),
         run_number,
+        run_options: None,
     })
     .unwrap();
 }
@@ -620,6 +621,7 @@ async fn continue_preflight_rejects_missing_history_blobs_without_appending_a_ru
                 },
             }],
             run_number: 1,
+            run_options: None,
         })
         .unwrap();
         line.append(TaskEvent::FinalAnswer {

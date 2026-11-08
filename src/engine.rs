@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::event::{Decision, ErrorReason, Event, EventEnvelope, RunStatus};
 use crate::model::{
     ContentBlock, DeltaSink, ImageSource, Message, ModelClient, ModelError, ModelReply,
+    ResolvedRunOptions, RunOptions,
 };
 use crate::taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 use crate::taskmemo::envelope::{export_taskmemo, load_taskmemo, Envelope, EnvelopeError};
@@ -114,6 +115,9 @@ pub enum EngineError {
     #[error("invalid engine configuration: {0}")]
     Config(String),
 
+    #[error("invalid run options: {0}")]
+    RunOptions(String),
+
     #[error("image error: {0}")]
     Image(#[from] ImageError),
 
@@ -142,6 +146,7 @@ pub struct Engine {
 pub struct QueuedInput {
     pub id: u64,
     pub goal: String,
+    pub run_options: ResolvedRunOptions,
 }
 
 /// A per-task FIFO of host inputs submitted while a run was in flight.
@@ -153,39 +158,40 @@ pub struct QueuedInput {
 /// draft if it wants "remember what I hadn't sent".
 #[derive(Default)]
 struct InputQueue {
-    items: VecDeque<(u64, TaskInput)>,
+    items: VecDeque<(u64, TaskInput, ResolvedRunOptions)>,
     next_id: u64,
 }
 
 impl InputQueue {
-    fn push(&mut self, input: TaskInput) -> u64 {
+    fn push(&mut self, input: TaskInput, run_options: ResolvedRunOptions) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.items.push_back((id, input));
+        self.items.push_back((id, input, run_options));
         id
     }
 
-    fn push_front(&mut self, id: u64, input: TaskInput) {
-        self.items.push_front((id, input));
+    fn push_front(&mut self, id: u64, input: TaskInput, run_options: ResolvedRunOptions) {
+        self.items.push_front((id, input, run_options));
     }
 
-    fn pop_front(&mut self) -> Option<(u64, TaskInput)> {
+    fn pop_front(&mut self) -> Option<(u64, TaskInput, ResolvedRunOptions)> {
         self.items.pop_front()
     }
 
     /// Remove a not-yet-executed item by id. Returns true if it was present.
     fn cancel(&mut self, id: u64) -> bool {
         let before = self.items.len();
-        self.items.retain(|(item_id, _)| *item_id != id);
+        self.items.retain(|(item_id, _, _)| *item_id != id);
         self.items.len() != before
     }
 
     fn snapshot(&self) -> Vec<QueuedInput> {
         self.items
             .iter()
-            .map(|(id, input)| QueuedInput {
+            .map(|(id, input, run_options)| QueuedInput {
                 id: *id,
                 goal: input.goal.clone(),
+                run_options: run_options.clone(),
             })
             .collect()
     }
@@ -217,16 +223,26 @@ struct ToolState {
 }
 
 impl EngineInner {
+    fn resolve_run_options(&self, options: &RunOptions) -> Result<ResolvedRunOptions, EngineError> {
+        self.model
+            .resolve_run_options(options)
+            .map_err(|err| EngineError::RunOptions(err.to_string()))
+    }
+
     /// Append a host input to the per-task queue. If no run is in flight, no
     /// terminal state will ever drain the queue, so drain it now — running the
     /// head item immediately is exactly what would have happened had a run
     /// just finished. A task with no journal at all has nothing to continue
     /// from; reject instead of leaving a permanently pending item behind.
-    fn enqueue_input(self: &Arc<Self>, input: TaskInput) -> Result<u64, EngineError> {
+    fn enqueue_input(
+        self: &Arc<Self>,
+        input: TaskInput,
+        run_options: ResolvedRunOptions,
+    ) -> Result<u64, EngineError> {
         if input.goal.trim().is_empty() {
             return Err(EngineError::InvalidGoal);
         }
-        let id = lock(&self.queue).push(input);
+        let id = lock(&self.queue).push(input, run_options);
         if lock(&self.active_run).is_none() {
             if let Err(err) = drain_queue(self) {
                 if matches!(err, EngineError::NoRun) {
@@ -279,6 +295,7 @@ pub struct RunHandle {
     /// terminal race into a queued input (v6 design §3 洞4) and to drain that
     /// queue immediately, so the downgraded input is not stranded.
     inner: Arc<EngineInner>,
+    run_options: ResolvedRunOptions,
 }
 
 impl RunHandle {
@@ -324,7 +341,9 @@ impl RunHandle {
                 // no later run is guaranteed to exist, the enqueue drains the
                 // queue itself when the engine is idle; otherwise the queue
                 // item waits for the run that is still finishing to drain it.
-                let id = self.inner.enqueue_input(TaskInput::text(text))?;
+                let id = self
+                    .inner
+                    .enqueue_input(TaskInput::text(text), self.run_options.clone())?;
                 Ok(SteerOutcome::Queued(id))
             }
         }
@@ -528,7 +547,20 @@ impl Engine {
     /// Start a new run. A task with an unfinished run must be resumed rather
     /// than submitted again, which keeps pending calls and turn budgets sane.
     pub async fn submit(&self, goal: String) -> Result<(RunHandle, EventStream), EngineError> {
-        self.start_run(TaskInput::text(goal), StartMode::Submit)
+        self.start_run(
+            TaskInput::text(goal),
+            RunOptions::default(),
+            StartMode::Submit,
+        )
+        .await
+    }
+
+    pub async fn submit_with_options(
+        &self,
+        goal: String,
+        options: RunOptions,
+    ) -> Result<(RunHandle, EventStream), EngineError> {
+        self.start_run(TaskInput::text(goal), options, StartMode::Submit)
             .await
     }
 
@@ -541,7 +573,16 @@ impl Engine {
         &self,
         input: TaskInput,
     ) -> Result<(RunHandle, EventStream), EngineError> {
-        self.start_run(input, StartMode::Submit).await
+        self.start_run(input, RunOptions::default(), StartMode::Submit)
+            .await
+    }
+
+    pub async fn submit_input_with_options(
+        &self,
+        input: TaskInput,
+        options: RunOptions,
+    ) -> Result<(RunHandle, EventStream), EngineError> {
+        self.start_run(input, options, StartMode::Submit).await
     }
 
     /// Append a new goal after the previous run has reached a terminal state.
@@ -549,7 +590,20 @@ impl Engine {
         &self,
         goal: String,
     ) -> Result<(RunHandle, EventStream), EngineError> {
-        self.start_run(TaskInput::text(goal), StartMode::Continue)
+        self.start_run(
+            TaskInput::text(goal),
+            RunOptions::default(),
+            StartMode::Continue,
+        )
+        .await
+    }
+
+    pub async fn continue_task_with_options(
+        &self,
+        goal: String,
+        options: RunOptions,
+    ) -> Result<(RunHandle, EventStream), EngineError> {
+        self.start_run(TaskInput::text(goal), options, StartMode::Continue)
             .await
     }
 
@@ -558,12 +612,22 @@ impl Engine {
         &self,
         input: TaskInput,
     ) -> Result<(RunHandle, EventStream), EngineError> {
-        self.start_run(input, StartMode::Continue).await
+        self.start_run(input, RunOptions::default(), StartMode::Continue)
+            .await
+    }
+
+    pub async fn continue_task_input_with_options(
+        &self,
+        input: TaskInput,
+        options: RunOptions,
+    ) -> Result<(RunHandle, EventStream), EngineError> {
+        self.start_run(input, options, StartMode::Continue).await
     }
 
     async fn start_run(
         &self,
         input: TaskInput,
+        requested_options: RunOptions,
         mode: StartMode,
     ) -> Result<(RunHandle, EventStream), EngineError> {
         if input.goal.trim().is_empty() {
@@ -574,6 +638,7 @@ impl Engine {
         if let Some(run_id) = active.as_ref() {
             return Err(EngineError::RunAlreadyActive(run_id.clone()));
         }
+        let run_options = self.inner.resolve_run_options(&requested_options)?;
 
         let entries = lock(&self.inner.taskline).replay()?;
         let view = TaskView::from_journal(&entries);
@@ -616,12 +681,13 @@ impl Engine {
             goal: input.goal,
             images,
             run_number,
+            run_options: Some(run_options.clone()),
         })?;
         drop(taskline);
         *active = Some(run_id.clone());
         drop(active);
 
-        Ok(spawn_run(self.inner.clone(), run_id, false))
+        Ok(spawn_run(self.inner.clone(), run_id, false, run_options))
     }
 
     /// Continue the unfinished run found in the task journal. Recovery is
@@ -638,10 +704,11 @@ impl Engine {
             return Err(EngineError::NotResumable(view.status));
         }
         let run_id = latest_run_id(&entries).ok_or(EngineError::NoRun)?;
+        let run_options = current_run_options(&self.inner, &entries)?;
         self.inner.freeze_tools();
         *active = Some(run_id.clone());
         drop(active);
-        Ok(spawn_run(self.inner.clone(), run_id, true))
+        Ok(spawn_run(self.inner.clone(), run_id, true, run_options))
     }
 
     /// Enqueue a host input while a run may still be in flight. The input is
@@ -652,7 +719,16 @@ impl Engine {
     /// The queue is in-memory and volatile (v6 design §2): queued items are
     /// never journaled and do not survive a restart.
     pub fn enqueue_input(&self, input: TaskInput) -> Result<u64, EngineError> {
-        self.inner.enqueue_input(input)
+        self.enqueue_input_with_options(input, RunOptions::default())
+    }
+
+    pub fn enqueue_input_with_options(
+        &self,
+        input: TaskInput,
+        options: RunOptions,
+    ) -> Result<u64, EngineError> {
+        let options = self.inner.resolve_run_options(&options)?;
+        self.inner.enqueue_input(input, options)
     }
 
     /// Enqueue a plain-text goal. Convenience over [`Engine::enqueue_input`].
@@ -763,7 +839,11 @@ impl ControlInbox {
     /// arrival order. This closes the terminal-race window where a steer was
     /// accepted by the channel but has no next step to consume it (v6 design
     /// §3 洞4). Decisions/cancels seen here are irrelevant to a finished run.
-    fn drain_remaining_steers(&mut self, queue: &Arc<Mutex<InputQueue>>) {
+    fn drain_remaining_steers(
+        &mut self,
+        queue: &Arc<Mutex<InputQueue>>,
+        run_options: &ResolvedRunOptions,
+    ) {
         while self.rx_open {
             match self.rx.try_recv() {
                 Ok(msg) => self.absorb(Some(msg)),
@@ -779,7 +859,7 @@ impl ControlInbox {
         }
         let mut q = lock(queue);
         for text in self.steers.drain(..) {
-            q.push(TaskInput::text(text));
+            q.push(TaskInput::text(text), run_options.clone());
         }
     }
 
@@ -841,13 +921,14 @@ impl ControlInbox {
         model: &dyn ModelClient,
         messages: &[Message],
         tools: &[ToolSpec],
+        options: &ResolvedRunOptions,
         timeout: Duration,
     ) -> ChatOutcome {
         if self.take_cancelled() {
             return ChatOutcome::Cancelled;
         }
 
-        let future = model.chat(messages, tools);
+        let future = model.chat_with_options(messages, tools, options);
         tokio::pin!(future);
         let mut timer = Box::pin(tokio::time::sleep(timeout));
         loop {
@@ -880,13 +961,14 @@ impl ControlInbox {
         messages: &[Message],
         tools: &[ToolSpec],
         sink: &mut dyn DeltaSink,
+        options: &ResolvedRunOptions,
         timeout: Duration,
     ) -> ChatOutcome {
         if self.take_cancelled() {
             return ChatOutcome::Cancelled;
         }
 
-        let future = model.chat_stream(messages, tools, sink);
+        let future = model.chat_stream_with_options(messages, tools, sink, options);
         tokio::pin!(future);
         let mut timer = Box::pin(tokio::time::sleep(timeout));
         loop {
@@ -1065,7 +1147,12 @@ impl DeltaSink for EmitSink<'_> {
     }
 }
 
-fn spawn_run(inner: Arc<EngineInner>, run_id: String, resume: bool) -> (RunHandle, EventStream) {
+fn spawn_run(
+    inner: Arc<EngineInner>,
+    run_id: String,
+    resume: bool,
+    run_options: ResolvedRunOptions,
+) -> (RunHandle, EventStream) {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let status = Arc::new(Mutex::new(RunStatus::Running));
@@ -1075,6 +1162,7 @@ fn spawn_run(inner: Arc<EngineInner>, run_id: String, resume: bool) -> (RunHandl
         control: control_tx,
         status: status.clone(),
         inner: inner.clone(),
+        run_options: run_options.clone(),
     };
     tokio::spawn(async move {
         run_task(
@@ -1084,6 +1172,7 @@ fn spawn_run(inner: Arc<EngineInner>, run_id: String, resume: bool) -> (RunHandl
             ControlInbox::new(control_rx),
             emitter,
             resume,
+            run_options,
         )
         .await;
     });
@@ -1097,8 +1186,9 @@ async fn run_task(
     mut inbox: ControlInbox,
     mut emitter: EventEmitter,
     resume: bool,
+    run_options: ResolvedRunOptions,
 ) {
-    let outcome = match run_loop(&inner, &mut inbox, &mut emitter, resume).await {
+    let outcome = match run_loop(&inner, &mut inbox, &mut emitter, resume, &run_options).await {
         Ok(outcome) => outcome,
         Err(err) => LoopOutcome::Failed(Failure::internal(err.to_string())),
     };
@@ -1106,7 +1196,7 @@ async fn run_task(
     // steer still buffered in the inbox — or that arrived after the loop
     // exited but before the control channel closes — has no next step to join.
     // Downgrade each into a queue item so it is neither lost nor erroring.
-    inbox.drain_remaining_steers(&inner.queue);
+    inbox.drain_remaining_steers(&inner.queue, &run_options);
     finalize(inner.clone(), run_id, status, emitter, outcome).await;
     // The run has reached a terminal state and released the active slot.
     // Drain the next queued input, if any, as a follow-up run (v6 design §2).
@@ -1119,7 +1209,7 @@ async fn run_task(
 /// drains when this follow-up run itself finishes, preserving FIFO order with
 /// one active run at a time.
 fn drain_queue(inner: &Arc<EngineInner>) -> Result<(), EngineError> {
-    let (id, input) = {
+    let (id, input, run_options) = {
         let mut queue = lock(&inner.queue);
         match queue.pop_front() {
             Some(entry) => entry,
@@ -1127,7 +1217,7 @@ fn drain_queue(inner: &Arc<EngineInner>) -> Result<(), EngineError> {
         }
     };
 
-    match start_queued_run(inner, input.clone()) {
+    match start_queued_run(inner, input.clone(), run_options.clone()) {
         Ok(started) => {
             // If the host dropped the engine (receiver gone), stop draining —
             // there is no one to receive follow-up runs.
@@ -1139,7 +1229,7 @@ fn drain_queue(inner: &Arc<EngineInner>) -> Result<(), EngineError> {
             // example, a host-started continue_task winning the active slot)
             // is retried when that run later finishes and drains the queue.
             // A permanently invalid item stays visible and cancellable.
-            lock(&inner.queue).push_front(id, input);
+            lock(&inner.queue).push_front(id, input, run_options);
             Err(err)
         }
     }
@@ -1150,6 +1240,7 @@ fn drain_queue(inner: &Arc<EngineInner>) -> Result<(), EngineError> {
 fn start_queued_run(
     inner: &Arc<EngineInner>,
     input: TaskInput,
+    run_options: ResolvedRunOptions,
 ) -> Result<(RunHandle, EventStream), EngineError> {
     if input.goal.trim().is_empty() {
         return Err(EngineError::InvalidGoal);
@@ -1186,12 +1277,13 @@ fn start_queued_run(
         goal: input.goal,
         images,
         run_number,
+        run_options: Some(run_options.clone()),
     })?;
     drop(taskline);
     *active = Some(run_id.clone());
     drop(active);
 
-    Ok(spawn_run(inner.clone(), run_id, false))
+    Ok(spawn_run(inner.clone(), run_id, false, run_options))
 }
 
 async fn run_loop(
@@ -1199,6 +1291,7 @@ async fn run_loop(
     inbox: &mut ControlInbox,
     emitter: &mut EventEmitter,
     resume: bool,
+    run_options: &ResolvedRunOptions,
 ) -> Result<LoopOutcome, EngineError> {
     let entries = inner.replay()?;
     let view = TaskView::from_journal(&entries);
@@ -1321,7 +1414,8 @@ async fn run_loop(
         }
 
         let tool_specs = inner.tool_specs();
-        let reply = match advance(inner, inbox, emitter, &messages, &tool_specs).await {
+        let reply = match advance(inner, inbox, emitter, &messages, &tool_specs, run_options).await
+        {
             ChatOutcome::Reply(reply) => reply,
             ChatOutcome::Cancelled => {
                 return Ok(LoopOutcome::Cancelled { reason: None });
@@ -1398,6 +1492,7 @@ async fn advance(
     emitter: &mut EventEmitter,
     messages: &[Message],
     tool_specs: &[ToolSpec],
+    run_options: &ResolvedRunOptions,
 ) -> ChatOutcome {
     if inner.model.supports_streaming() {
         let emitted_any;
@@ -1409,6 +1504,7 @@ async fn advance(
                     messages,
                     tool_specs,
                     &mut sink,
+                    run_options,
                     inner.config.model_timeout,
                 )
                 .await;
@@ -1434,6 +1530,7 @@ async fn advance(
             inner.model.as_ref(),
             messages,
             tool_specs,
+            run_options,
             inner.config.model_timeout,
         )
         .await
@@ -1895,6 +1992,30 @@ fn latest_run_id(entries: &[Journaled]) -> Option<String> {
         TaskEvent::RunStarted { run_id, .. } => Some(run_id.clone()),
         _ => None,
     })
+}
+
+fn current_run_options(
+    inner: &EngineInner,
+    entries: &[Journaled],
+) -> Result<ResolvedRunOptions, EngineError> {
+    let persisted = entries
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.event {
+            TaskEvent::RunStarted { run_options, .. } => Some(run_options.clone()),
+            _ => None,
+        })
+        .flatten();
+    match persisted {
+        Some(options) => {
+            inner
+                .model
+                .validate_resolved_run_options(&options)
+                .map_err(|err| EngineError::RunOptions(err.to_string()))?;
+            Ok(options)
+        }
+        None => inner.resolve_run_options(&RunOptions::default()),
+    }
 }
 
 fn last_rejected_call(entries: &[Journaled]) -> Option<&str> {

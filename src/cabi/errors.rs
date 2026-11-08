@@ -70,6 +70,7 @@ impl CabiError {
         match err {
             EngineError::InvalidGoal
             | EngineError::Config(_)
+            | EngineError::RunOptions(_)
             | EngineError::Envelope(_)
             | EngineError::Image(_)
             | EngineError::Load(_)

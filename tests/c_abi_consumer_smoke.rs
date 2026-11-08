@@ -18,7 +18,8 @@ fn current_header_links_and_runs_against_the_cdylib() {
 static void *symbols[] = {
   (void *)&mako_cancel, (void *)&mako_cancel_queued,
   (void *)&mako_complete_host_tool, (void *)&mako_continue_task,
-  (void *)&mako_continue_task_input, (void *)&mako_decide,
+  (void *)&mako_continue_task_input,
+  (void *)&mako_continue_task_input_with_options, (void *)&mako_decide,
   (void *)&mako_engine_create, (void *)&mako_engine_create_with_api_key,
   (void *)&mako_engine_destroy,
   (void *)&mako_enqueue, (void *)&mako_export, (void *)&mako_last_error,
@@ -27,11 +28,12 @@ static void *symbols[] = {
   (void *)&mako_poll_host_tool, (void *)&mako_queue_snapshot,
   (void *)&mako_register_host_tools, (void *)&mako_resume,
   (void *)&mako_run_destroy, (void *)&mako_steer, (void *)&mako_submit,
-  (void *)&mako_submit_input, (void *)&mako_task_status
+  (void *)&mako_submit_input, (void *)&mako_submit_input_with_options,
+  (void *)&mako_task_status
 };
 
 int main(int argc, char **argv) {
-  if (argc != 2 || sizeof(symbols) / sizeof(symbols[0]) != 25) return 10;
+  if (argc != 2 || sizeof(symbols) / sizeof(symbols[0]) != 27) return 10;
   if (setenv("MAKO_API_KEY", "fake-local-key", 1) != 0) return 11;
   char config[4096];
   int written = snprintf(config, sizeof(config),
@@ -51,18 +53,24 @@ int main(int argc, char **argv) {
       "\"input_schema\":{\"type\":\"object\"},\"effect\":\"read_only\","
       "\"timeout_ms\":1000}]}";
   if (mako_register_host_tools(engine, (const uint8_t *)manifest, sizeof(manifest) - 1) != MAKO_OK) return 14;
+  const char run_options[] = "{\"reasoning_effort\":\"low\"}";
+  MakoRun *run = (MakoRun *)1;
+  if (mako_submit_input_with_options(
+          engine, (const uint8_t *)"go", 2, NULL, 0,
+          (const uint8_t *)run_options, sizeof(run_options) - 1,
+          &run) != MAKO_ERR_INVALID_ARG || run != NULL) return 15;
   mako_engine_destroy(engine);
 
   engine = NULL;
-  if (mako_engine_create((const uint8_t *)config, (size_t)written, &engine) != MAKO_OK) return 15;
+  if (mako_engine_create((const uint8_t *)config, (size_t)written, &engine) != MAKO_OK) return 16;
   mako_engine_destroy(engine);
 
   const char builtin_true[] = "{\"taskdir\":\"ignored\",\"builtin_tools\":true}";
   engine = (MakoEngine *)1;
-  if (mako_engine_create((const uint8_t *)builtin_true, sizeof(builtin_true) - 1, &engine) != MAKO_ERR_INVALID_ARG || engine != NULL) return 16;
+  if (mako_engine_create((const uint8_t *)builtin_true, sizeof(builtin_true) - 1, &engine) != MAKO_ERR_INVALID_ARG || engine != NULL) return 17;
   const char legacy[] = "{\"taskdir\":\"ignored\",\"builtin_tools\":false,\"host_sandbox\":\"full_responsibility\"}";
   engine = (MakoEngine *)1;
-  if (mako_engine_create((const uint8_t *)legacy, sizeof(legacy) - 1, &engine) != MAKO_ERR_INVALID_ARG || engine != NULL) return 17;
+  if (mako_engine_create((const uint8_t *)legacy, sizeof(legacy) - 1, &engine) != MAKO_ERR_INVALID_ARG || engine != NULL) return 18;
   return 0;
 }
 "#,
