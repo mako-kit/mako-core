@@ -1,6 +1,6 @@
 # mako-core 宿主工具接缝
 
-> 状态：一期规格，待总架构审核。本文只定义 `mako-core` 与宿主 `mako-tools` 的最小接缝；不改 agent 循环，不承载 CAD/CAM、工程或设备业务。
+> 状态：一期规格已审核，实现已落地。本文只定义 `mako-core` 与宿主 `mako-tools` 的最小接缝；不改 agent 循环，不承载 CAD/CAM、工程或设备业务。
 
 ## 1. 场景与范围
 

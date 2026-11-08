@@ -76,6 +76,7 @@ pub fn worker_kind(effect: ToolEffect) -> Option<WorkerKind> {
         ToolEffect::Write => Some(WorkerKind::File),
         ToolEffect::Shell => Some(WorkerKind::Shell),
         ToolEffect::Network => Some(WorkerKind::Http),
+        ToolEffect::SideEffect => None,
     }
 }
 

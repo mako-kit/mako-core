@@ -12,8 +12,8 @@ use tokio::sync::mpsc::error::TryRecvError;
 use crate::taskmemo::TaskInput;
 use crate::{
     assemble_with, default_registry, ApprovalMode, AssembledCapabilities, CapabilitySpec, Decision,
-    Engine, EngineConfig, HostSandbox, McpConnector, McpServerSpec, ModelClient, OpenAiClient,
-    RunStatus, StdioConnector, ToolEffect, ToolRegistry,
+    Engine, EngineConfig, HostSandbox, HostToolPoll, McpConnector, McpServerSpec, ModelClient,
+    OpenAiClient, RunStatus, StdioConnector, ToolEffect, ToolRegistry,
 };
 
 use super::errors::*;
@@ -74,6 +74,8 @@ struct CabiConfig {
     mcp_servers: Vec<CabiMcpServer>,
     #[serde(default)]
     skill_dir: Option<String>,
+    #[serde(default = "default_true")]
+    builtin_tools: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +101,10 @@ fn default_base_url() -> String {
 
 fn default_model() -> String {
     DEFAULT_MODEL.to_owned()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn parse_config(raw: &str) -> CabiResult<CabiConfig> {
@@ -305,8 +311,12 @@ fn build_parts(
         .with_image_support(config.image_support)
         .with_timeout(engine_config.model_timeout);
     let model: Arc<dyn ModelClient> = Arc::new(client);
-    let tools = default_registry(&engine_config.tool_config())
-        .map_err(|err| CabiError::internal(format!("failed to build tool registry: {err}")))?;
+    let tools = if config.builtin_tools {
+        default_registry(&engine_config.tool_config())
+            .map_err(|err| CabiError::internal(format!("failed to build tool registry: {err}")))?
+    } else {
+        ToolRegistry::new()
+    };
     let capabilities = capability_spec(config)?;
     Ok((engine_config, model, tools, capabilities))
 }
@@ -562,6 +572,86 @@ fn task_status(engine: *mut MakoEngine) -> CabiResult<i32> {
     let engine = unsafe { &*engine };
     let view = engine.engine.task_view().map_err(CabiError::from_engine)?;
     Ok(status_code(view.status))
+}
+
+fn register_host_tools(engine: *mut MakoEngine, manifest_json: &str) -> CabiResult<()> {
+    if engine.is_null() {
+        return Err(CabiError::new(MAKO_ERR_NULL_HANDLE, "engine is null"));
+    }
+    // SAFETY: the caller promises the engine pointer is valid and thread-affine.
+    let engine = unsafe { &*engine };
+    engine
+        .engine
+        .register_host_tools(manifest_json)
+        .map_err(CabiError::from_engine)
+}
+
+fn poll_host_tool(
+    engine: *mut MakoEngine,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> CabiResult<i32> {
+    if engine.is_null() {
+        return Err(CabiError::new(MAKO_ERR_NULL_HANDLE, "engine is null"));
+    }
+    if out_len.is_null() {
+        return Err(CabiError::invalid("out_len must not be null"));
+    }
+    if out_cap > 0 && out_buf.is_null() {
+        return Err(CabiError::invalid(
+            "out_buf must not be null when out_cap > 0",
+        ));
+    }
+    // SAFETY: the caller promises the engine pointer is valid and thread-affine.
+    let engine = unsafe { &*engine };
+    match engine.engine.poll_host_tool(out_cap) {
+        HostToolPoll::Empty => {
+            // SAFETY: `out_len` was checked non-null above.
+            unsafe { *out_len = 0 };
+            Ok(MAKO_POLL_EMPTY)
+        }
+        HostToolPoll::BufferTooSmall(needed) => {
+            // SAFETY: `out_len` was checked non-null above.
+            unsafe { *out_len = needed };
+            Ok(MAKO_POLL_BUFFER_TOO_SMALL)
+        }
+        HostToolPoll::Ready(bytes) => {
+            let code = write_bytes(
+                &bytes,
+                out_buf,
+                out_cap,
+                out_len,
+                MAKO_POLL_BUFFER_TOO_SMALL,
+            );
+            if code == MAKO_OK {
+                Ok(MAKO_POLL_OK)
+            } else {
+                Err(CabiError::internal(
+                    "host tool broker returned bytes larger than the accepted capacity",
+                ))
+            }
+        }
+    }
+}
+
+fn complete_host_tool(
+    engine: *mut MakoEngine,
+    request_id: &str,
+    result_json: &str,
+) -> CabiResult<()> {
+    if engine.is_null() {
+        return Err(CabiError::new(MAKO_ERR_NULL_HANDLE, "engine is null"));
+    }
+    if request_id.trim().is_empty() {
+        return Err(CabiError::invalid("request_id must not be empty"));
+    }
+    // SAFETY: the caller promises the engine pointer is valid and thread-affine.
+    let engine = unsafe { &*engine };
+    engine
+        .engine
+        .complete_host_tool(request_id, result_json)
+        .map_err(CabiError::from_engine)
 }
 
 fn poll_event(
@@ -1001,6 +1091,48 @@ pub extern "C" fn mako_resume(engine: *mut MakoEngine, out_run: *mut *mut MakoRu
 #[no_mangle]
 pub extern "C" fn mako_task_status(engine: *mut MakoEngine) -> i32 {
     ffi_guard(|| result_with_code(task_status(engine)))
+}
+
+#[no_mangle]
+pub extern "C" fn mako_register_host_tools(
+    engine: *mut MakoEngine,
+    manifest_ptr: *const u8,
+    manifest_len: usize,
+) -> i32 {
+    ffi_guard(|| {
+        result_to_code(
+            read_utf8(manifest_ptr, manifest_len)
+                .and_then(|manifest| register_host_tools(engine, &manifest)),
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mako_poll_host_tool(
+    engine: *mut MakoEngine,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    ffi_guard(|| result_with_code(poll_host_tool(engine, out_buf, out_cap, out_len)))
+}
+
+#[no_mangle]
+pub extern "C" fn mako_complete_host_tool(
+    engine: *mut MakoEngine,
+    request_id_ptr: *const u8,
+    request_id_len: usize,
+    result_ptr: *const u8,
+    result_len: usize,
+) -> i32 {
+    ffi_guard(|| {
+        result_to_code(
+            read_utf8(request_id_ptr, request_id_len).and_then(|request_id| {
+                read_utf8(result_ptr, result_len)
+                    .and_then(|result| complete_host_tool(engine, &request_id, &result))
+            }),
+        )
+    })
 }
 
 #[no_mangle]

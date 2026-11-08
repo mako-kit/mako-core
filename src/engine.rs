@@ -28,8 +28,10 @@ use crate::taskmemo::taskline::{
 };
 use crate::taskmemo::{ImageError, LoadError, TaskInput};
 use crate::tools::{
-    check_permission_with_execution, default_profile, sandbox, validate_profile, ApprovalMode,
-    Profile, ToolConfig, ToolEffect, ToolError, ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
+    check_permission_with_execution, default_profile,
+    host::{parse_manifest, HostToolBroker, HostToolError, HostToolPoll},
+    sandbox, validate_profile, ApprovalMode, Profile, ToolCallContext, ToolConfig, ToolEffect,
+    ToolError, ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
 };
 
 /// Maximum amount of a tool result placed in the model view. The full result
@@ -148,6 +150,12 @@ pub enum EngineError {
 
     #[error("journal image error: {0}")]
     Load(#[from] LoadError),
+
+    #[error("invalid host tools: {0}")]
+    HostToolsInvalid(String),
+
+    #[error("host tools state misuse: {0}")]
+    HostToolsState(String),
 }
 
 /// Public engine handle. It is cheap to clone: all durable state is shared
@@ -217,7 +225,8 @@ impl InputQueue {
 struct EngineInner {
     config: EngineConfig,
     model: Arc<dyn ModelClient>,
-    tools: ToolRegistry,
+    tools: Mutex<ToolState>,
+    host_tools: Arc<HostToolBroker>,
     taskline: Arc<Mutex<FsTaskLine>>,
     detailbook: Arc<Mutex<FsDetailBook>>,
     active_run: Mutex<Option<String>>,
@@ -229,6 +238,12 @@ struct EngineInner {
     /// a previous run reached a terminal state. The host receives them via
     /// `Engine::next_run` (which owns the receiving end).
     auto_run_tx: mpsc::UnboundedSender<(RunHandle, EventStream)>,
+}
+
+struct ToolState {
+    registry: ToolRegistry,
+    frozen: bool,
+    host_registered: bool,
 }
 
 impl EngineInner {
@@ -420,11 +435,17 @@ impl Engine {
         detailbook: FsDetailBook,
     ) -> Self {
         let (auto_run_tx, auto_run_rx) = mpsc::unbounded_channel();
+        let host_tools = Arc::new(HostToolBroker::default());
         Self {
             inner: Arc::new(EngineInner {
                 config,
                 model,
-                tools,
+                tools: Mutex::new(ToolState {
+                    registry: tools,
+                    frozen: false,
+                    host_registered: false,
+                }),
+                host_tools,
                 taskline: Arc::new(Mutex::new(taskline)),
                 detailbook: Arc::new(Mutex::new(detailbook)),
                 active_run: Mutex::new(None),
@@ -456,6 +477,50 @@ impl Engine {
         let taskline = lock(&self.inner.taskline);
         let detailbook = lock(&self.inner.detailbook);
         export_taskmemo(&taskline, &detailbook, upto_seq).map_err(EngineError::from)
+    }
+
+    /// Atomically add the one host capability manifest before the first run.
+    pub fn register_host_tools(&self, manifest_json: &str) -> Result<(), EngineError> {
+        self.inner.ensure_host_tools_registerable()?;
+        let tools = parse_manifest(manifest_json, self.inner.host_tools.clone())
+            .map_err(|err| EngineError::HostToolsInvalid(err.to_string()))?;
+        let mut state = lock(&self.inner.tools);
+        ensure_host_tools_registerable(&state)?;
+
+        let mut registry = state.registry.clone();
+        for tool in tools {
+            registry
+                .register(tool)
+                .map_err(|err| EngineError::HostToolsInvalid(err.to_string()))?;
+        }
+        state.registry = registry;
+        state.host_registered = true;
+        Ok(())
+    }
+
+    pub fn poll_host_tool(&self, capacity: usize) -> HostToolPoll {
+        self.inner.host_tools.poll(capacity)
+    }
+
+    pub fn complete_host_tool(
+        &self,
+        request_id: &str,
+        result_json: &str,
+    ) -> Result<(), EngineError> {
+        self.inner
+            .host_tools
+            .complete(request_id, result_json)
+            .map_err(|err| match err {
+                HostToolError::InvalidResult(_) => EngineError::HostToolsInvalid(err.to_string()),
+                HostToolError::UnknownRequest(_) | HostToolError::NotDelivered(_) => {
+                    EngineError::HostToolsState(err.to_string())
+                }
+                _ => EngineError::HostToolsState(err.to_string()),
+            })
+    }
+
+    pub fn close_host_tools(&self) {
+        self.inner.host_tools.close();
     }
 
     /// Start a new run. A task with an unfinished run must be resumed rather
@@ -542,6 +607,7 @@ impl Engine {
             .count() as u32
             + 1;
         let images = self.inner.normalize_host_images(input.images)?;
+        self.inner.freeze_tools();
         let mut taskline = lock(&self.inner.taskline);
         taskline.append(TaskEvent::RunStarted {
             run_id: run_id.clone(),
@@ -570,6 +636,7 @@ impl Engine {
             return Err(EngineError::NotResumable(view.status));
         }
         let run_id = latest_run_id(&entries).ok_or(EngineError::NoRun)?;
+        self.inner.freeze_tools();
         *active = Some(run_id.clone());
         drop(active);
         Ok(spawn_run(self.inner.clone(), run_id, true))
@@ -1110,6 +1177,7 @@ fn start_queued_run(
         .count() as u32
         + 1;
     let images = inner.normalize_host_images(input.images)?;
+    inner.freeze_tools();
     let mut taskline = lock(&inner.taskline);
     taskline.append(TaskEvent::RunStarted {
         run_id: run_id.clone(),
@@ -1250,7 +1318,7 @@ async fn run_loop(
             messages.push(Message::user(steer));
         }
 
-        let tool_specs = inner.tools.specs();
+        let tool_specs = inner.tool_specs();
         let reply = match advance(inner, inbox, emitter, &messages, &tool_specs).await {
             ChatOutcome::Reply(reply) => reply,
             ChatOutcome::Cancelled => {
@@ -1388,7 +1456,7 @@ async fn execute_batch(
             args: call.args.clone(),
         });
 
-        let Some(tool_ref) = inner.tools.get(&call.name) else {
+        let Some(tool_ref) = inner.tool(&call.name) else {
             record_tool_output(
                 inner,
                 batch,
@@ -1491,6 +1559,7 @@ async fn execute_batch(
 
         let unsupported_full_responsibility = inner.config.profile.host_sandbox
             == crate::tools::HostSandbox::FullResponsibility
+            && execution != ToolExecution::Host
             && !sandbox::platform_supported();
         if unsupported_full_responsibility && !escape_hatch_recorded {
             inner.append(TaskEvent::EscapeHatchUsed {
@@ -1505,13 +1574,12 @@ async fn execute_batch(
 
         let skip_os_sandbox = escape_hatch || unsupported_full_responsibility;
 
-        let output = if execution == ToolExecution::InProcess {
-            tokio::select! {
+        let output = match execution {
+            ToolExecution::InProcess => tokio::select! {
                 output = execute_in_process_tool(inner, &call.name, call.args.clone()) => output,
                 _ = inbox.wait_cancelled() => return Ok(BatchOutcome::Cancelled),
-            }
-        } else {
-            tokio::select! {
+            },
+            ToolExecution::Worker => tokio::select! {
                 output = execute_confined_tool(
                     inner,
                     &call.name,
@@ -1520,7 +1588,19 @@ async fn execute_batch(
                     skip_os_sandbox,
                 ) => output,
                 _ = inbox.wait_cancelled() => return Ok(BatchOutcome::Cancelled),
-            }
+            },
+            ToolExecution::Host => tokio::select! {
+                output = execute_host_tool(
+                    inner,
+                    &call.name,
+                    call.args.clone(),
+                    ToolCallContext {
+                        run_id: emitter.run_id.clone(),
+                        call_id: call.call_id.clone(),
+                    },
+                ) => output,
+                _ = inbox.wait_cancelled() => return Ok(BatchOutcome::Cancelled),
+            },
         };
         record_tool_output(inner, batch, call, output, messages, emitter)?;
 
@@ -1610,7 +1690,7 @@ fn record_tool_output(
 }
 
 async fn execute_in_process_tool(inner: &EngineInner, name: &str, args: Value) -> ToolOutput {
-    let Some(tool) = inner.tools.get(name) else {
+    let Some(tool) = inner.tool(name) else {
         return ToolOutput::error(DetailKind::ToolError, format!("unknown tool `{name}`"));
     };
     match tokio::time::timeout(inner.config.tool_timeout, tool.execute(args)).await {
@@ -1620,6 +1700,21 @@ async fn execute_in_process_tool(inner: &EngineInner, name: &str, args: Value) -
             tool.cancel();
             ToolOutput::error(DetailKind::ToolError, format!("tool `{name}` timed out"))
         }
+    }
+}
+
+async fn execute_host_tool(
+    inner: &EngineInner,
+    name: &str,
+    args: Value,
+    context: ToolCallContext,
+) -> ToolOutput {
+    let Some(tool) = inner.tool(name) else {
+        return ToolOutput::error(DetailKind::ToolError, format!("unknown tool `{name}`"));
+    };
+    match tool.execute_with_context(args, context).await {
+        Ok(output) => output,
+        Err(err) => ToolOutput::error(DetailKind::ToolError, err.to_string()),
     }
 }
 
@@ -1931,6 +2026,22 @@ fn open_turn_id(entries: &[Journaled]) -> Option<u32> {
 }
 
 impl EngineInner {
+    fn ensure_host_tools_registerable(&self) -> Result<(), EngineError> {
+        ensure_host_tools_registerable(&lock(&self.tools))
+    }
+
+    fn freeze_tools(&self) {
+        lock(&self.tools).frozen = true;
+    }
+
+    fn tool_specs(&self) -> Vec<ToolSpec> {
+        lock(&self.tools).registry.specs()
+    }
+
+    fn tool(&self, name: &str) -> Option<Arc<dyn crate::tools::Tool>> {
+        lock(&self.tools).registry.get(name)
+    }
+
     fn replay(&self) -> Result<Vec<Journaled>, EngineError> {
         Ok(lock(&self.taskline).replay()?)
     }
@@ -1966,6 +2077,20 @@ impl EngineInner {
         }
         Ok(normalized)
     }
+}
+
+fn ensure_host_tools_registerable(state: &ToolState) -> Result<(), EngineError> {
+    if state.frozen {
+        return Err(EngineError::HostToolsState(
+            "registration must happen before the first run".into(),
+        ));
+    }
+    if state.host_registered {
+        return Err(EngineError::HostToolsState(
+            "host tools were already registered".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn run_started_message(

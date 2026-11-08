@@ -72,13 +72,15 @@ impl CabiError {
             | EngineError::Config(_)
             | EngineError::Envelope(_)
             | EngineError::Image(_)
-            | EngineError::Load(_) => Self::invalid(message),
+            | EngineError::Load(_)
+            | EngineError::HostToolsInvalid(_) => Self::invalid(message),
             EngineError::RunAlreadyActive(_)
             | EngineError::UnfinishedRun(_)
             | EngineError::TaskAlreadyStarted
             | EngineError::NotResumable(_)
             | EngineError::NoRun
-            | EngineError::RunClosed => Self::state(message),
+            | EngineError::RunClosed
+            | EngineError::HostToolsState(_) => Self::state(message),
             EngineError::TaskLine(_) | EngineError::Detail(_) | EngineError::Io { .. } => {
                 Self::internal(message)
             }

@@ -17,6 +17,7 @@ use thiserror::Error;
 use crate::taskmemo::detailbook::DetailKind;
 
 pub mod common;
+pub mod host;
 pub mod permission;
 pub mod sandbox;
 
@@ -39,6 +40,13 @@ pub use permission::{
 pub enum ToolExecution {
     InProcess,
     Worker,
+    Host,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallContext {
+    pub run_id: String,
+    pub call_id: String,
 }
 
 /// The model-visible description of a tool.
@@ -167,6 +175,14 @@ pub trait Tool: Send + Sync {
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError>;
+
+    async fn execute_with_context(
+        &self,
+        args: Value,
+        _context: ToolCallContext,
+    ) -> Result<ToolOutput, ToolError> {
+        self.execute(args).await
+    }
 
     /// Reserved cancellation hook. MVP tools are short-lived commands/requests;
     /// the default is deliberately a no-op.

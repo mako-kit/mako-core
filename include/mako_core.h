@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /*
- * mako-core v8 C ABI
+ * mako-core additive C ABI (v3 freeze through host-tools)
  *
  * ABI compatibility: every v3 function keeps its exact signature. v6 only adds
  * new functions (mako_steer / mako_enqueue / mako_cancel_queued /
@@ -17,6 +17,7 @@ extern "C" {
  * "stream_reset") that flows through the unchanged mako_poll_event.
  * v8 adds mako_submit_input / mako_continue_task_input for image input; the
  * v3 text entry points above are unchanged.
+ * host-tools adds three functions below; every earlier symbol is unchanged.
  *
  * Threading and ownership:
  * - All calls using the same MakoEngine or MakoRun handle, and the matching
@@ -31,7 +32,8 @@ extern "C" {
  * - Byte pointers are borrowed only for the duration of the call. The binding
  *   never retains host pointers.
  * - core never invokes a host callback. Events are pulled with
- *   mako_poll_event().
+ *   mako_poll_event(); executable host-tool calls are pulled separately with
+ *   mako_poll_host_tool().
  */
 
 typedef struct MakoEngine MakoEngine;
@@ -115,7 +117,8 @@ enum MakoDecisionCode {
  *     "effect": "network",                         // optional; default network
  *     "timeout_ms": 30000                          // optional, > 0
  *   }],
- *   "skill_dir": "/path/to/skill"                  // optional; dir with skill.json
+ *   "skill_dir": "/path/to/skill",                 // optional; dir with skill.json
+ *   "builtin_tools": true                          // optional; old default true
  * }
  *
  * MCP servers run as host-declared external processes, not confined workers.
@@ -213,6 +216,48 @@ int32_t mako_resume(MakoEngine *engine, MakoRun **out_run);
 
 /* Returns one MAKO_STATUS_* value on success, otherwise a negative error code. */
 int32_t mako_task_status(MakoEngine *engine);
+
+/*
+ * Atomically register one mako-tools JSON manifest before the first
+ * submit/continue/resume. Re-registration and registration after a run starts
+ * return MAKO_ERR_STATE_MISUSE. The manifest is copied during this call.
+ *
+ * {"schema_version":1,"provider":"mako-tools","tools":[{
+ *   "name":"mako__domain__verb","description":"...",
+ *   "input_schema":{"type":"object"},
+ *   "effect":"read_only|side_effect","timeout_ms":30000
+ * }]}
+ */
+int32_t mako_register_host_tools(MakoEngine *engine,
+                                 const uint8_t *manifest_json,
+                                 size_t manifest_len);
+
+/*
+ * Poll one executable host-tool call or cancellation without blocking. Uses
+ * the MAKO_POLL_* codes and the same BUFFER_TOO_SMALL retention contract as
+ * mako_poll_event. MAKO_POLL_CLOSED is not returned while engine is alive.
+ * Messages are JSON tagged with type=call or type=cancel. Only a delivered
+ * call authorizes execution; action_request remains an observation event.
+ */
+int32_t mako_poll_host_tool(MakoEngine *engine,
+                            uint8_t *out_buf,
+                            size_t out_cap,
+                            size_t *out_len);
+
+/*
+ * Complete one delivered request exactly once with a UTF-8 JSON result.
+ * Unknown, cancelled, timed-out, late, or duplicate request ids return
+ * MAKO_ERR_STATE_MISUSE. Invalid result JSON/schema leaves the request pending
+ * for retry.
+ * Success: {"ok":true,"content":<json>,"summary":"...","metadata":<json>}
+ * Failure: {"ok":false,"error":{"code":"failed","message":"...",
+ *           "retryable":false,"details":<json>}}
+ */
+int32_t mako_complete_host_tool(MakoEngine *engine,
+                                const uint8_t *request_id,
+                                size_t request_id_len,
+                                const uint8_t *result_json,
+                                size_t result_len);
 
 /*
  * Poll one event without blocking.

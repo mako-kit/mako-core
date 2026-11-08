@@ -35,7 +35,9 @@ pub use taskmemo::{ContentBlock, ImageError, ImageSource, LoadError, TaskInput, 
 pub use tools::common::http::HttpRequestTool;
 pub use tools::common::read_file::ReadFileTool;
 pub use tools::common::write_file::WriteFileTool;
+pub use tools::host::{HostToolBroker, HostToolError, HostToolPoll};
 pub use tools::{
     default_profile, default_registry, validate_profile, ApprovalMode, HostSandbox, Profile, Tool,
-    ToolConfig, ToolEffect, ToolError, ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
+    ToolCallContext, ToolConfig, ToolEffect, ToolError, ToolExecution, ToolOutput, ToolRegistry,
+    ToolSpec,
 };

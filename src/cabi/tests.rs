@@ -51,6 +51,7 @@ fn cabi_engine(
 struct ScriptModel {
     replies: Mutex<VecDeque<ModelReply>>,
     seen: Mutex<Vec<Vec<Message>>>,
+    tools_seen: Mutex<Vec<Vec<ToolSpec>>>,
 }
 
 impl ScriptModel {
@@ -58,6 +59,7 @@ impl ScriptModel {
         Arc::new(Self {
             replies: Mutex::new(replies.into()),
             seen: Mutex::new(Vec::new()),
+            tools_seen: Mutex::new(Vec::new()),
         })
     }
 }
@@ -67,9 +69,10 @@ impl ModelClient for ScriptModel {
     async fn chat(
         &self,
         messages: &[Message],
-        _tools: &[ToolSpec],
+        tools: &[ToolSpec],
     ) -> Result<ModelReply, ModelError> {
         self.seen.lock().unwrap().push(messages.to_vec());
+        self.tools_seen.lock().unwrap().push(tools.to_vec());
         Ok(self
             .replies
             .lock()
@@ -252,6 +255,53 @@ fn poll_bytes(run: *mut MakoRun, cap: usize) -> (i32, Vec<u8>, usize) {
     (code, buffer, len)
 }
 
+fn poll_host_bytes(engine: *mut MakoEngine, cap: usize) -> (i32, Vec<u8>, usize) {
+    let mut buffer = vec![0u8; cap];
+    let mut len = 0usize;
+    let buffer_ptr = if cap == 0 {
+        ptr::null_mut()
+    } else {
+        buffer.as_mut_ptr()
+    };
+    let code = mako_poll_host_tool(engine, buffer_ptr, cap, &mut len);
+    if code == MAKO_POLL_OK {
+        buffer.truncate(len);
+    }
+    (code, buffer, len)
+}
+
+fn host_manifest(effect: &str, timeout_ms: u64) -> String {
+    json!({
+        "schema_version": 1,
+        "provider": "mako-tools",
+        "tools": [{
+            "name": "mako__project__check",
+            "description": "check project",
+            "input_schema": {"type": "object"},
+            "effect": effect,
+            "timeout_ms": timeout_ms
+        }]
+    })
+    .to_string()
+}
+
+fn wait_host_message(engine: *mut MakoEngine) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "host tool call did not arrive");
+        let (code, _, needed) = poll_host_bytes(engine, 0);
+        match code {
+            MAKO_POLL_EMPTY => thread::sleep(Duration::from_millis(1)),
+            MAKO_POLL_BUFFER_TOO_SMALL => {
+                let (retry, bytes, _) = poll_host_bytes(engine, needed);
+                assert_eq!(retry, MAKO_POLL_OK);
+                return serde_json::from_slice(&bytes).unwrap();
+            }
+            other => panic!("unexpected host poll code: {other}"),
+        }
+    }
+}
+
 fn parse_event(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).unwrap()
 }
@@ -278,6 +328,298 @@ fn drain_until_closed(run: *mut MakoRun) -> Vec<Value> {
             other => panic!("unexpected poll code: {other}"),
         }
     }
+}
+
+#[test]
+fn host_tool_cabi_round_trip_preserves_structured_result_and_abi_state() {
+    let dir = TempDir::new().unwrap();
+    let model = ScriptModel::new(vec![
+        ModelReply::calls(vec![ToolCall::new(
+            "call-1",
+            "mako__project__check",
+            json!({"project": "demo"}),
+        )]),
+        ModelReply::text("finished"),
+    ]);
+    let mut engine = cabi_engine(dir.path(), model.clone(), ToolRegistry::new());
+    let engine_ptr = &mut *engine as *mut MakoEngine;
+    let manifest = host_manifest("read_only", 1_000);
+    assert_eq!(
+        mako_register_host_tools(engine_ptr, manifest.as_ptr(), manifest.len()),
+        MAKO_OK
+    );
+
+    let goal = b"check the project";
+    let mut run = ptr::null_mut();
+    assert_eq!(
+        mako_submit(engine_ptr, goal.as_ptr(), goal.len(), &mut run),
+        MAKO_OK
+    );
+    assert_eq!(
+        mako_register_host_tools(engine_ptr, manifest.as_ptr(), manifest.len()),
+        MAKO_ERR_STATE_MISUSE
+    );
+
+    let request = wait_host_message(engine_ptr);
+    assert_eq!(request["type"], "call");
+    assert_eq!(request["call_id"], "call-1");
+    assert_eq!(request["arguments"]["project"], "demo");
+    let request_id = request["request_id"].as_str().unwrap();
+    let invalid_result = json!({"ok": true, "summary": "missing content"}).to_string();
+    assert_eq!(
+        mako_complete_host_tool(
+            engine_ptr,
+            request_id.as_ptr(),
+            request_id.len(),
+            invalid_result.as_ptr(),
+            invalid_result.len(),
+        ),
+        MAKO_ERR_INVALID_ARG
+    );
+    let result = json!({
+        "ok": true,
+        "content": {"revision": 18, "invalidated": ["cam"]},
+        "summary": "checked revision 18",
+        "metadata": {"source": "fake-host"}
+    })
+    .to_string();
+    assert_eq!(
+        mako_complete_host_tool(
+            engine_ptr,
+            request_id.as_ptr(),
+            request_id.len(),
+            result.as_ptr(),
+            result.len(),
+        ),
+        MAKO_OK
+    );
+    assert_eq!(
+        mako_complete_host_tool(
+            engine_ptr,
+            request_id.as_ptr(),
+            request_id.len(),
+            result.as_ptr(),
+            result.len(),
+        ),
+        MAKO_ERR_STATE_MISUSE
+    );
+
+    let events = drain_until_closed(run);
+    assert!(events.iter().any(|event| {
+        event_type(event) == "action_result" && event["event"]["summary"] == "checked revision 18"
+    }));
+    assert!(events.iter().any(|event| event_type(event) == "done"));
+    let seen = model.seen.lock().unwrap();
+    let tool_message = seen
+        .last()
+        .unwrap()
+        .iter()
+        .find(|message| message.role == "tool")
+        .unwrap()
+        .text_content()
+        .unwrap();
+    assert!(tool_message.contains("\"revision\":18"));
+    assert!(model.tools_seen.lock().unwrap()[0]
+        .iter()
+        .any(|tool| tool.name == "mako__project__check"));
+    mako_run_destroy(run);
+}
+
+#[test]
+fn invalid_manifest_is_atomic_and_does_not_consume_registration() {
+    let dir = TempDir::new().unwrap();
+    let model = ScriptModel::new(vec![ModelReply::text("done")]);
+    let mut engine = cabi_engine(dir.path(), model, ToolRegistry::new());
+    let engine_ptr = &mut *engine as *mut MakoEngine;
+    let invalid = json!({
+        "schema_version": 1,
+        "provider": "mako-tools",
+        "tools": [
+            {
+                "name": "duplicate",
+                "description": "one",
+                "input_schema": {"type": "object"},
+                "effect": "read_only",
+                "timeout_ms": 1000
+            },
+            {
+                "name": "duplicate",
+                "description": "two",
+                "input_schema": {"type": "object"},
+                "effect": "read_only",
+                "timeout_ms": 1000
+            }
+        ]
+    })
+    .to_string();
+    assert_eq!(
+        mako_register_host_tools(engine_ptr, invalid.as_ptr(), invalid.len()),
+        MAKO_ERR_INVALID_ARG
+    );
+
+    let valid = host_manifest("read_only", 1_000);
+    assert_eq!(
+        mako_register_host_tools(engine_ptr, valid.as_ptr(), valid.len()),
+        MAKO_OK
+    );
+    assert_eq!(
+        mako_register_host_tools(engine_ptr, valid.as_ptr(), valid.len()),
+        MAKO_ERR_STATE_MISUSE
+    );
+}
+
+#[test]
+fn side_effect_is_not_dispatched_before_host_approval() {
+    let dir = TempDir::new().unwrap();
+    let model = ScriptModel::new(vec![ModelReply::calls(vec![ToolCall::new(
+        "call-1",
+        "mako__project__check",
+        json!({}),
+    )])]);
+    let mut engine = cabi_engine(dir.path(), model, ToolRegistry::new());
+    let engine_ptr = &mut *engine as *mut MakoEngine;
+    let manifest = host_manifest("side_effect", 1_000);
+    assert_eq!(
+        mako_register_host_tools(engine_ptr, manifest.as_ptr(), manifest.len()),
+        MAKO_OK
+    );
+    let mut run = ptr::null_mut();
+    assert_eq!(mako_submit(engine_ptr, b"x".as_ptr(), 1, &mut run), MAKO_OK);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "confirmation event did not arrive"
+        );
+        let (code, bytes, needed) = poll_bytes(run, 4096);
+        match code {
+            MAKO_POLL_OK if event_type(&parse_event(&bytes)) == "need_confirm" => break,
+            MAKO_POLL_OK => {}
+            MAKO_POLL_EMPTY => thread::sleep(Duration::from_millis(1)),
+            MAKO_POLL_BUFFER_TOO_SMALL => panic!("unexpected event size: {needed}"),
+            other => panic!("unexpected poll code: {other}"),
+        }
+    }
+    assert_eq!(poll_host_bytes(engine_ptr, 0).0, MAKO_POLL_EMPTY);
+    assert_eq!(
+        mako_decide(run, b"call-1".as_ptr(), 6, MAKO_DECISION_REJECT),
+        MAKO_OK
+    );
+    let events = drain_until_closed(run);
+    assert!(events.iter().any(|event| event_type(event) == "done"));
+    assert_eq!(poll_host_bytes(engine_ptr, 0).0, MAKO_POLL_EMPTY);
+    mako_run_destroy(run);
+}
+
+#[test]
+fn cancellation_removes_a_not_yet_delivered_host_call() {
+    let dir = TempDir::new().unwrap();
+    let model = ScriptModel::new(vec![ModelReply::calls(vec![ToolCall::new(
+        "call-1",
+        "mako__project__check",
+        json!({}),
+    )])]);
+    let mut engine = cabi_engine(dir.path(), model, ToolRegistry::new());
+    let engine_ptr = &mut *engine as *mut MakoEngine;
+    let manifest = host_manifest("read_only", 1_000);
+    assert_eq!(
+        mako_register_host_tools(engine_ptr, manifest.as_ptr(), manifest.len()),
+        MAKO_OK
+    );
+    let mut run = ptr::null_mut();
+    assert_eq!(mako_submit(engine_ptr, b"x".as_ptr(), 1, &mut run), MAKO_OK);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "host call did not become pending"
+        );
+        match poll_host_bytes(engine_ptr, 0).0 {
+            MAKO_POLL_EMPTY => thread::sleep(Duration::from_millis(1)),
+            MAKO_POLL_BUFFER_TOO_SMALL => break,
+            other => panic!("unexpected host poll code: {other}"),
+        }
+    }
+    assert_eq!(mako_cancel(run), MAKO_OK);
+    let events = drain_until_closed(run);
+    assert!(events
+        .iter()
+        .any(|event| { event_type(event) == "error" && event["event"]["reason"] == "cancelled" }));
+    assert_eq!(poll_host_bytes(engine_ptr, 4096).0, MAKO_POLL_EMPTY);
+    mako_run_destroy(run);
+}
+
+#[test]
+fn timeout_removes_a_not_yet_delivered_host_call() {
+    let dir = TempDir::new().unwrap();
+    let model = ScriptModel::new(vec![
+        ModelReply::calls(vec![ToolCall::new(
+            "call-1",
+            "mako__project__check",
+            json!({}),
+        )]),
+        ModelReply::text("recovered"),
+    ]);
+    let mut engine = cabi_engine(dir.path(), model, ToolRegistry::new());
+    let engine_ptr = &mut *engine as *mut MakoEngine;
+    let manifest = host_manifest("read_only", 20);
+    assert_eq!(
+        mako_register_host_tools(engine_ptr, manifest.as_ptr(), manifest.len()),
+        MAKO_OK
+    );
+    let mut run = ptr::null_mut();
+    assert_eq!(mako_submit(engine_ptr, b"x".as_ptr(), 1, &mut run), MAKO_OK);
+
+    let events = drain_until_closed(run);
+    assert!(events.iter().any(|event| {
+        event_type(event) == "action_result" && event["event"]["error_reason"] == "timeout"
+    }));
+    assert_eq!(poll_host_bytes(engine_ptr, 4096).0, MAKO_POLL_EMPTY);
+    mako_run_destroy(run);
+}
+
+#[test]
+fn timeout_cancels_a_delivered_call_and_rejects_late_completion() {
+    let dir = TempDir::new().unwrap();
+    let model = ScriptModel::new(vec![
+        ModelReply::calls(vec![ToolCall::new(
+            "call-1",
+            "mako__project__check",
+            json!({}),
+        )]),
+        ModelReply::text("recovered"),
+    ]);
+    let mut engine = cabi_engine(dir.path(), model, ToolRegistry::new());
+    let engine_ptr = &mut *engine as *mut MakoEngine;
+    let manifest = host_manifest("read_only", 20);
+    assert_eq!(
+        mako_register_host_tools(engine_ptr, manifest.as_ptr(), manifest.len()),
+        MAKO_OK
+    );
+    let mut run = ptr::null_mut();
+    assert_eq!(mako_submit(engine_ptr, b"x".as_ptr(), 1, &mut run), MAKO_OK);
+    let request = wait_host_message(engine_ptr);
+    let request_id = request["request_id"].as_str().unwrap();
+    let _events = drain_until_closed(run);
+
+    let result = json!({"ok": true, "content": {}, "summary": "late"}).to_string();
+    assert_eq!(
+        mako_complete_host_tool(
+            engine_ptr,
+            request_id.as_ptr(),
+            request_id.len(),
+            result.as_ptr(),
+            result.len(),
+        ),
+        MAKO_ERR_STATE_MISUSE
+    );
+    let cancel = wait_host_message(engine_ptr);
+    assert_eq!(cancel["type"], "cancel");
+    assert_eq!(cancel["request_id"], request_id);
+    assert_eq!(cancel["reason"], "timeout");
+    mako_run_destroy(run);
 }
 
 fn wait_for_event(run: *mut MakoRun, wanted: &str) -> Value {
@@ -1375,4 +1717,20 @@ fn config_json_rejects_a_missing_mcp_env_variable() {
         debug.contains("MAKO_TEST_MCP_MISSING_TOKEN"),
         "error must name the missing variable: {debug}"
     );
+}
+
+#[test]
+fn builtin_tools_false_builds_without_worker_or_platform_tools() {
+    set_test_api_key();
+    let dir = tempfile::tempdir().unwrap();
+    let config_json = json!({
+        "taskdir": dir.path().join("task").to_string_lossy(),
+        "workspace_root": dir.path().join("workspace").to_string_lossy(),
+        "builtin_tools": false
+    })
+    .to_string();
+
+    let parts =
+        build_engine_parts(&config_json, &runtime(), &RecordingConnector::default()).unwrap();
+    assert!(parts.registry.is_empty());
 }

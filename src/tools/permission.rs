@@ -25,6 +25,7 @@ pub enum ToolEffect {
     Write,
     Shell,
     Network,
+    SideEffect,
 }
 
 impl FromStr for ToolEffect {
@@ -36,6 +37,7 @@ impl FromStr for ToolEffect {
             "write" => Ok(Self::Write),
             "shell" => Ok(Self::Shell),
             "network" => Ok(Self::Network),
+            "side_effect" | "side-effect" => Ok(Self::SideEffect),
             other => Err(format!("unknown tool effect `{other}`")),
         }
     }
@@ -154,6 +156,7 @@ pub fn check_with_execution(
     }
 
     match effect {
+        ToolEffect::ReadOnly if execution == ToolExecution::Host => Ok(()),
         ToolEffect::ReadOnly => {
             // Structured file readers pass the path they intend to read. A
             // read-only tool with no path argument (for example an in-memory
@@ -168,6 +171,11 @@ pub fn check_with_execution(
         ToolEffect::Write => check_write_path(profile, call, workspace_root),
         ToolEffect::Network if execution == ToolExecution::InProcess => Ok(()),
         ToolEffect::Network => check_http_url(profile, call),
+        ToolEffect::SideEffect if execution == ToolExecution::Host => Ok(()),
+        ToolEffect::SideEffect => Err(ToolError::PermissionDenied {
+            tool: call.name.clone(),
+            message: "side_effect is only valid for host tools".into(),
+        }),
         // Shell file/network policy is only enforceable by the OS sandbox; the
         // permission layer cannot statically understand an arbitrary command.
         ToolEffect::Shell => Ok(()),
@@ -550,6 +558,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("url"));
+    }
+
+    #[test]
+    fn host_tool_arguments_are_opaque_to_file_path_policy() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let profile = default_profile(&workspace);
+        let call = call("mako__project__check", json!({"path": "../logical-id"}));
+
+        check_with_execution(
+            &profile,
+            &call,
+            ToolEffect::ReadOnly,
+            &workspace,
+            ToolExecution::Host,
+        )
+        .unwrap();
     }
 
     #[cfg(unix)]

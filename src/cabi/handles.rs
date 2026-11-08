@@ -17,6 +17,12 @@ pub struct MakoEngine {
     pub(crate) _connections: Vec<Arc<crate::capability::McpConnection>>,
 }
 
+impl Drop for MakoEngine {
+    fn drop(&mut self) {
+        self.engine.close_host_tools();
+    }
+}
+
 /// Opaque host handle for one run and its event queue.
 pub struct MakoRun {
     pub(crate) handle: RunHandle,
