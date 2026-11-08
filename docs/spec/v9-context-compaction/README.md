@@ -1,6 +1,6 @@
 # mako-core v9：Working View、上下文压缩与 FFI readiness wait
 
-> 状态：**设计待 review，尚未实现**。基线为 `845ba76`、27 个 C ABI 符号。
+> 状态：**P0 已批准并实现；P1 readiness wait 明确后置**。基线保持 27 个 C ABI 符号。
 > 顺序：P0 Working View + context compaction 先单独实现；P1 readiness wait 后续单独实现，不混成一个大提交。
 > 范围只在 `mako-core`；不修改 Maker/mako-app，不引入模型目录服务，不搬运外部 TS pipeline。
 
@@ -24,6 +24,13 @@ BM25、向量检索、通用 memory service、跨任务知识库和应用 UI 均
 - `Steered` 位于两个 batch 之间，属于其后推进步的用户输入；不能被单独切走。
 
 任何仍有 pending tool call、待审批、取消/超时竞争或未完成写入的 batch 都是不可分割的 mandatory segment。压缩范围只能由闭合 run/turn/batch 组成，`covered_seq` 不得从 batch 中间开始或结束。
+
+### 2.1 兼容规则
+
+- v9 writer 将 envelope schema bump 到 3；reader 接受 schema 1/2/3、已知 event 的缺省字段和未知 JSON 字段；未知 `type` 必须拒绝，不能静默跳过事实。
+- writer 只写当前事件形态；新增字段必须有旧日志缺省语义。`ResolvedRunOptions.context_profile` 缺失时使用明确标记的 compatibility profile。
+- `RequestSnapshot` 只用于审计和确定性重建，不从快照恢复授权；恢复时工具仍以当前 registry/policy 为准。
+- import 在取得 taskdir lease 并确认目标为空后先 fsync `.mako-import-incomplete`，成功发布全部 blob/journal 后删除并同步目录。marker 存在时普通 open/resume fail closed；不把合法前缀当成完整导入。
 
 ## 3. 每个 run 的上下文预算
 
@@ -91,6 +98,8 @@ renderer 替代当前“先 hydrate 全历史，再截断”的路径，分两�
 
 当前 goal 的图片是 mandatory；计划阶段先按 profile 估算图片成本，materialize 才读取 blob 并编码。图片本身无法合法放入 hard budget 时返回 `context_budget_exceeded`，不能静默删图。
 
+每次真正派发模型请求前追加 secret-free `RequestSnapshot`：包含实际 request 的 SHA-256、结构化 messages/tool schema、冻结的 model/reasoning/profile 和来源 journal seq。为维持“原文只在 DetailBook”的边界，tool payload 与 data-URL 图片在结构化副本中用可追溯占位符替代，完整请求由 hash + 原始 TaskMemo facts 确认；它不保存 API key、Authorization header、provider request headers 或 transport 对象，也不因旧快照中出现某工具而重新授权该工具。
+
 ## 5. 持久化压缩事实
 
 TaskLine 追加两种事件；原事件和 DetailBook 内容不变：
@@ -149,6 +158,8 @@ ContextCompactionFailed {
 - 若已有有效 persisted summary，可继续用它；否则 renderer 可减少“最近 6 turn”中的最老可选 turn，生成一个更小但仍包含全部 mandatory 状态的合法 view，并在 failure 记录中写 `reduced_recent_turns`。
 - 不得丢 system、当前 goal、当前 open turn、未完成 batch、pending call/审批/结果语义。无法在 hard budget 内保留这些内容时以 `context_budget_exceeded` 结束，不发送非法请求。
 - provider 拒绝正常请求仍按现有 provider 错误映射；core 不因 context error 自动删参数、删工具调用或重复执行副作用。
+
+工具结果若在进入 DetailBook 前受 `max_output_bytes` 限制，`ToolResulted.partial` 必须保存 `original_bytes`（已知时）、`retained_bytes` 和原因；后续 renderer/UI 不得把 retained blob 标成完整原文。Working View 的 64 KiB preview 截短不改变 DetailBook 完整性，因此不设置该 partial 标志。
 
 ## 8. P1：统一 readiness wait（后续独立提交）
 

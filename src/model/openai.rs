@@ -1,5 +1,6 @@
 //! Minimal non-streaming client for OpenAI-compatible chat completion APIs.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -7,8 +8,8 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::model::{
-    ContentBlock, ImageSource, Message, ModelClient, ModelError, ModelReply, ReasoningEffort,
-    ReasoningRequest, ResolvedRunOptions, RunOptions, ToolCall,
+    ContentBlock, ImageSource, Message, ModelClient, ModelContextProfile, ModelError, ModelReply,
+    ReasoningEffort, ReasoningRequest, ResolvedRunOptions, RunOptions, ToolCall,
 };
 use crate::tools::ToolSpec;
 
@@ -21,6 +22,8 @@ pub struct OpenAiClient {
     timeout: Duration,
     image_support: bool,
     reasoning_effort_support: ReasoningEffortSupport,
+    default_context_profile: ModelContextProfile,
+    model_context_profiles: HashMap<String, ModelContextProfile>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -59,6 +62,8 @@ impl OpenAiClient {
             timeout: Duration::from_secs(120),
             image_support: false,
             reasoning_effort_support: ReasoningEffortSupport::Unknown,
+            default_context_profile: ModelContextProfile::default(),
+            model_context_profiles: HashMap::new(),
         }
     }
 
@@ -76,6 +81,16 @@ impl OpenAiClient {
 
     pub fn with_reasoning_effort_support(mut self, support: ReasoningEffortSupport) -> Self {
         self.reasoning_effort_support = support;
+        self
+    }
+
+    pub fn with_context_profiles(
+        mut self,
+        default: ModelContextProfile,
+        by_model: HashMap<String, ModelContextProfile>,
+    ) -> Self {
+        self.default_context_profile = default;
+        self.model_context_profiles = by_model;
         self
     }
 
@@ -306,6 +321,11 @@ impl ModelClient for OpenAiClient {
             model: Some(model.to_owned()),
             requested_reasoning_effort: requested,
             reasoning_request,
+            context_profile: self
+                .model_context_profiles
+                .get(model)
+                .unwrap_or(&self.default_context_profile)
+                .clone(),
         })
     }
 
@@ -748,8 +768,19 @@ mod tests {
 
     #[test]
     fn run_options_resolve_model_and_reasoning_request_semantics() {
+        let mut profiles = HashMap::new();
+        profiles.insert(
+            "run-model".into(),
+            ModelContextProfile {
+                effective_context_tokens: 32_000,
+                reserved_output_tokens: 2_000,
+                estimator_id: "run-profile".into(),
+                safety_margin_tokens: 128,
+            },
+        );
         let client = OpenAiClient::new("http://localhost", "test", "default-model")
-            .with_reasoning_effort_support(ReasoningEffortSupport::Supported);
+            .with_reasoning_effort_support(ReasoningEffortSupport::Supported)
+            .with_context_profiles(ModelContextProfile::default(), profiles);
         let explicit = client
             .resolve_run_options(&RunOptions {
                 model: Some("run-model".into()),
@@ -759,6 +790,7 @@ mod tests {
         assert_eq!(explicit.model.as_deref(), Some("run-model"));
         assert_eq!(explicit.requested_reasoning_effort, ReasoningEffort::High);
         assert_eq!(explicit.reasoning_request, ReasoningRequest::High);
+        assert_eq!(explicit.context_profile.estimator_id, "run-profile");
         let body = client
             .build_body(&[Message::user("hello")], &[], false, &explicit)
             .unwrap();
@@ -769,6 +801,7 @@ mod tests {
         assert_eq!(automatic.model.as_deref(), Some("default-model"));
         assert_eq!(automatic.requested_reasoning_effort, ReasoningEffort::Auto);
         assert_eq!(automatic.reasoning_request, ReasoningRequest::Omitted);
+        assert_eq!(automatic.context_profile, ModelContextProfile::default());
         let body = client
             .build_body(&[Message::user("hello")], &[], true, &automatic)
             .unwrap();

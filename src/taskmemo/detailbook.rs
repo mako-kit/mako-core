@@ -5,7 +5,7 @@
 //! integrity check.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -104,6 +104,43 @@ impl FsDetailBook {
 
     pub fn key_for(content: &[u8]) -> String {
         hash_content(content)
+    }
+
+    /// Verify a blob by streaming its full hash, then read one bounded slice.
+    pub fn get_slice_verified(
+        &self,
+        key: &str,
+        offset: u64,
+        limit: usize,
+    ) -> Result<(Vec<u8>, u64), DetailError> {
+        let path = self.blob_path(key)?;
+        let mut file = File::open(&path).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                DetailError::NotFound(key.to_owned())
+            } else {
+                io_error(&path, err)
+            }
+        })?;
+        let total = file.metadata().map_err(|e| io_error(&path, e))?.len();
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer).map_err(|e| io_error(&path, e))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        if hex::encode(hasher.finalize()) != key {
+            return Err(DetailError::Corrupt(key.to_owned()));
+        }
+        let applied = limit.min(total.saturating_sub(offset) as usize);
+        file.seek(SeekFrom::Start(offset.min(total)))
+            .map_err(|e| io_error(&path, e))?;
+        let mut slice = vec![0; applied];
+        file.read_exact(&mut slice)
+            .map_err(|e| io_error(&path, e))?;
+        Ok((slice, total))
     }
 
     fn blob_path(&self, key: &str) -> Result<PathBuf, DetailError> {

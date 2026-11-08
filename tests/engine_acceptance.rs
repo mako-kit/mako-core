@@ -424,6 +424,19 @@ async fn core_limits_every_tool_result_before_persistence() {
     assert_eq!(handle.status(), RunStatus::Done);
     assert!(truncated);
     assert_eq!(engine.task_view().unwrap().actions[0].detail.bytes, 4);
+    let entries = FsTaskLine::open_read_only(dir.path())
+        .unwrap()
+        .replay()
+        .unwrap();
+    assert!(entries.iter().any(|entry| matches!(
+        &entry.event,
+        TaskEvent::ToolResulted {
+            partial: Some(partial),
+            ..
+        } if partial.original_bytes == Some(10)
+            && partial.retained_bytes == 4
+            && partial.reason == "core_max_output_bytes"
+    )));
 }
 
 #[tokio::test]
@@ -1037,6 +1050,7 @@ async fn resume_does_not_replay_a_completed_tool_call() {
             call_id: "c1".into(),
             detail,
             is_error: false,
+            partial: None,
         })
         .unwrap();
     }
@@ -1086,6 +1100,7 @@ async fn resume_executes_only_the_remaining_calls_from_a_crashed_batch() {
             call_id: "c1".into(),
             detail,
             is_error: false,
+            partial: None,
         })
         .unwrap();
     }
@@ -1146,6 +1161,7 @@ async fn taskmemo_can_handoff_a_running_task_to_another_model() {
         call_id: "c1".into(),
         detail,
         is_error: false,
+        partial: None,
     })
     .unwrap();
     let envelope = mako_core::export_taskmemo(&line, &book, None).unwrap();

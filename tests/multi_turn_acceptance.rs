@@ -350,6 +350,7 @@ async fn terminal_pending_is_synthesized_in_tool_call_order_without_rewriting_th
             call_id: "c1".into(),
             detail,
             is_error: false,
+            partial: None,
         })
         .unwrap();
         line.append(TaskEvent::ConfirmationDecision {
@@ -428,6 +429,7 @@ async fn resume_does_not_synthesize_the_pending_batch_it_is_about_to_execute() {
             call_id: "c1".into(),
             detail,
             is_error: false,
+            partial: None,
         })
         .unwrap();
     }
@@ -475,6 +477,7 @@ fn seed_duplicate_call_runs(taskdir: &std::path::Path, missing_first: bool) {
             call_id: "call_0".into(),
             detail: first_detail,
             is_error: false,
+            partial: None,
         })
         .unwrap();
         line.append(TaskEvent::FinalAnswer {
@@ -508,6 +511,7 @@ fn seed_duplicate_call_runs(taskdir: &std::path::Path, missing_first: bool) {
             call_id: "call_0".into(),
             detail: second_detail,
             is_error: false,
+            partial: None,
         })
         .unwrap();
         line.append(TaskEvent::FinalAnswer {

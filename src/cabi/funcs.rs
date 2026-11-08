@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::ptr;
@@ -11,9 +12,9 @@ use tokio::sync::mpsc::error::TryRecvError;
 use crate::taskmemo::TaskInput;
 use crate::{
     assemble_with, ApprovalMode, AssembledCapabilities, CapabilitySpec, Decision, Engine,
-    EngineConfig, HostToolPoll, McpConnector, McpServerSpec, ModelClient, OpenAiClient,
-    ReasoningEffortSupport, RunOptions, RunStatus, SimpleToolPolicy, StdioConnector, ToolEffect,
-    ToolPolicy, ToolRegistry,
+    EngineConfig, HostToolPoll, McpConnector, McpServerSpec, ModelClient, ModelContextProfile,
+    OpenAiClient, ReasoningEffortSupport, RunOptions, RunStatus, SimpleToolPolicy, StdioConnector,
+    ToolEffect, ToolPolicy, ToolRegistry,
 };
 
 use super::errors::*;
@@ -52,6 +53,10 @@ pub(super) struct CabiConfig {
     image_support: bool,
     #[serde(default)]
     reasoning_effort_support: Option<String>,
+    #[serde(default)]
+    context_profile: Option<ModelContextProfile>,
+    #[serde(default)]
+    model_context_profiles: HashMap<String, ModelContextProfile>,
     #[serde(default)]
     approval_mode: Option<String>,
     #[serde(default)]
@@ -120,6 +125,20 @@ pub(super) fn parse_config(raw: &str) -> CabiResult<CabiConfig> {
     }
     if config.model.trim().is_empty() {
         return Err(CabiError::invalid("config.model must not be empty"));
+    }
+    let default_profile = config.context_profile.clone().unwrap_or_default();
+    default_profile
+        .validate()
+        .map_err(|err| CabiError::invalid(format!("config.context_profile: {err}")))?;
+    for (model, profile) in &config.model_context_profiles {
+        if model.trim().is_empty() {
+            return Err(CabiError::invalid(
+                "config.model_context_profiles keys must not be empty",
+            ));
+        }
+        profile.validate().map_err(|err| {
+            CabiError::invalid(format!("config.model_context_profiles[{model:?}]: {err}"))
+        })?;
     }
     reject_legacy_system_config(&config)?;
     if config.builtin_tools {
@@ -325,6 +344,10 @@ fn build_parts(
     let client = OpenAiClient::new(config.base_url.clone(), api_key, config.model.clone())
         .with_image_support(config.image_support)
         .with_reasoning_effort_support(reasoning_effort_support)
+        .with_context_profiles(
+            config.context_profile.clone().unwrap_or_default(),
+            config.model_context_profiles.clone(),
+        )
         .with_timeout(engine_config.model_timeout);
     let model: Arc<dyn ModelClient> = Arc::new(client);
     let tools = ToolRegistry::new();

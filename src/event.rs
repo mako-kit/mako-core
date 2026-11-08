@@ -82,6 +82,7 @@ pub enum ErrorReason {
     ModelNotFound,
     UnsupportedParam,
     ContextLengthExceeded,
+    ContextBudgetExceeded,
     Cancelled,
     Timeout,
     WorkerMissing,
@@ -197,6 +198,10 @@ mod tests {
             (
                 ErrorReason::ContextLengthExceeded,
                 "context_length_exceeded",
+            ),
+            (
+                ErrorReason::ContextBudgetExceeded,
+                "context_budget_exceeded",
             ),
             (ErrorReason::Cancelled, "cancelled"),
             (ErrorReason::Timeout, "timeout"),

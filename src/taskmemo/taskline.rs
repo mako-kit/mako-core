@@ -15,9 +15,24 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::event::{Decision, RunStatus};
-use crate::model::ResolvedRunOptions;
+use crate::model::{Message, ResolvedRunOptions};
 use crate::taskmemo::detailbook::DetailRef;
 use crate::taskmemo::types::{ImageSource, ToolCall};
+use crate::tools::ToolSpec;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_bytes: Option<u64>,
+    pub retained_bytes: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeqRange {
+    pub start: u64,
+    pub end: u64,
+}
 
 /// A journal entry with its position in the append-only log.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,6 +91,35 @@ pub enum TaskEvent {
         call_id: String,
         detail: DetailRef,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial: Option<PartialDetail>,
+    },
+    /// Exact secret-free request envelope sent to the model. It is audit
+    /// state only and never re-authorizes tools during replay.
+    RequestSnapshot {
+        run_id: String,
+        turn_id: u32,
+        source_upto_seq: u64,
+        request_sha256: String,
+        messages: Vec<Message>,
+        tools: Vec<ToolSpec>,
+        run_options: ResolvedRunOptions,
+    },
+    ContextCompacted {
+        version: u32,
+        compaction_id: String,
+        for_run_id: String,
+        covered_seq: SeqRange,
+        summary: String,
+        source_detail_refs: Vec<DetailRef>,
+        estimator_id: String,
+        summary_generation: u32,
+    },
+    ContextCompactionFailed {
+        for_run_id: String,
+        candidate_seq: SeqRange,
+        reason: String,
+        fallback: String,
     },
     FinalAnswer {
         text: String,
@@ -155,12 +199,16 @@ impl TaskView {
                 }
                 TaskEvent::ConfirmationDecision { .. }
                 | TaskEvent::Steered { .. }
-                | TaskEvent::EscapeHatchUsed { .. } => {}
+                | TaskEvent::EscapeHatchUsed { .. }
+                | TaskEvent::RequestSnapshot { .. }
+                | TaskEvent::ContextCompacted { .. }
+                | TaskEvent::ContextCompactionFailed { .. } => {}
                 TaskEvent::ToolResulted {
                     turn_id,
                     call_id,
                     detail,
                     is_error,
+                    ..
                 } => {
                     view.pending_calls
                         .retain(|call| call.call_id.as_str() != call_id.as_str());
@@ -220,6 +268,9 @@ pub enum TaskLineError {
     #[error("taskline is read-only: {path:?}")]
     ReadOnly { path: PathBuf },
 
+    #[error("import_incomplete: task directory contains an unfinished import: {path:?}")]
+    ImportIncomplete { path: PathBuf },
+
     #[error("taskline I/O error at {path:?}: {source}")]
     Io {
         path: PathBuf,
@@ -246,6 +297,7 @@ pub enum TaskLineError {
 }
 
 pub(crate) const TASKDIR_LOCK_FILE: &str = ".mako-task.lock";
+pub(crate) const IMPORT_INCOMPLETE_FILE: &str = ".mako-import-incomplete";
 
 /// Exclusive OS-backed lease for all mutations within one task directory.
 /// Closing the file (including process death) releases the lock.
@@ -297,6 +349,10 @@ impl FsTaskLine {
     pub fn new(taskdir: impl Into<PathBuf>) -> Result<Self, TaskLineError> {
         let taskdir = taskdir.into();
         let lease = TaskDirLease::try_acquire(&taskdir)?;
+        let marker = taskdir.join(IMPORT_INCOMPLETE_FILE);
+        if marker.exists() {
+            return Err(TaskLineError::ImportIncomplete { path: marker });
+        }
         Self::new_with_lease(taskdir, lease)
     }
 
@@ -712,6 +768,17 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_import_marker_fails_closed() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(IMPORT_INCOMPLETE_FILE), b"incomplete").unwrap();
+        assert!(matches!(
+            FsTaskLine::new(dir.path()),
+            Err(TaskLineError::ImportIncomplete { .. })
+        ));
+        assert!(FsTaskLine::open_read_only(dir.path()).is_ok());
+    }
+
+    #[test]
     fn process_death_releases_cross_process_writer_lease() {
         let dir = tempdir().unwrap();
         let ready = dir.path().join("holder-ready");
@@ -775,6 +842,7 @@ mod tests {
                 call_id: call_id.into(),
                 detail: detail(),
                 is_error: false,
+                partial: None,
             })
             .unwrap();
         }
@@ -927,6 +995,7 @@ mod tests {
             call_id: "c1".into(),
             detail: detail(),
             is_error: false,
+            partial: None,
         })
         .unwrap();
 

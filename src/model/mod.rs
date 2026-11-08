@@ -138,6 +138,52 @@ pub struct ResolvedRunOptions {
     pub model: Option<String>,
     pub requested_reasoning_effort: ReasoningEffort,
     pub reasoning_request: ReasoningRequest,
+    #[serde(default)]
+    pub context_profile: ModelContextProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelContextProfile {
+    pub effective_context_tokens: u32,
+    pub reserved_output_tokens: u32,
+    pub estimator_id: String,
+    pub safety_margin_tokens: u32,
+}
+
+impl Default for ModelContextProfile {
+    fn default() -> Self {
+        Self {
+            effective_context_tokens: 8_192,
+            reserved_output_tokens: 1_024,
+            estimator_id: "compat_bytes_v1".into(),
+            safety_margin_tokens: 256,
+        }
+    }
+}
+
+impl ModelContextProfile {
+    pub fn validate(&self) -> Result<(), ModelError> {
+        if self.effective_context_tokens == 0
+            || self.reserved_output_tokens >= self.effective_context_tokens
+        {
+            return Err(ModelError::UnsupportedParameter(
+                "context profile requires effective_context_tokens > reserved_output_tokens".into(),
+            ));
+        }
+        if self.estimator_id.trim().is_empty() {
+            return Err(ModelError::UnsupportedParameter(
+                "context profile estimator_id must not be empty".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenEstimate {
+    pub estimated_tokens: u64,
+    pub uncertainty_tokens: u64,
 }
 
 impl ModelReply {
@@ -290,6 +336,7 @@ pub trait ModelClient: Send + Sync {
             model: None,
             requested_reasoning_effort: effort,
             reasoning_request: ReasoningRequest::Omitted,
+            context_profile: ModelContextProfile::default(),
         })
     }
 
@@ -300,11 +347,15 @@ pub trait ModelClient: Send + Sync {
         &self,
         options: &ResolvedRunOptions,
     ) -> Result<(), ModelError> {
+        options.context_profile.validate()?;
         let resolved = self.resolve_run_options(&RunOptions {
             model: options.model.clone(),
             reasoning_effort: Some(options.requested_reasoning_effort),
         })?;
-        if resolved != *options {
+        if resolved.model != options.model
+            || resolved.requested_reasoning_effort != options.requested_reasoning_effort
+            || resolved.reasoning_request != options.reasoning_request
+        {
             return Err(ModelError::UnsupportedParameter(
                 "persisted run options are incompatible with this model client".into(),
             ));
@@ -322,6 +373,31 @@ pub trait ModelClient: Send + Sync {
         _options: &ResolvedRunOptions,
     ) -> Result<ModelReply, ModelError> {
         self.chat(messages, tools).await
+    }
+
+    fn estimate_request(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        _options: &ResolvedRunOptions,
+    ) -> Result<TokenEstimate, ModelError> {
+        let mut bytes = serde_json::to_vec(messages)
+            .map_err(|err| ModelError::Protocol(err.to_string()))?
+            .len() as u64;
+        bytes += serde_json::to_vec(tools)
+            .map_err(|err| ModelError::Protocol(err.to_string()))?
+            .len() as u64;
+        bytes += (messages.len() as u64) * 32;
+        bytes += messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| matches!(block, ContentBlock::Image(_)))
+            .count() as u64
+            * 4_096;
+        Ok(TokenEstimate {
+            estimated_tokens: bytes,
+            uncertainty_tokens: bytes / 10,
+        })
     }
 
     /// Streaming variant: push text deltas to `sink` as they arrive and return

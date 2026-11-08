@@ -23,8 +23,8 @@ pub use engine::{
 pub use event::{Decision, ErrorReason, Event, EventEnvelope, RunStatus};
 pub use model::{
     openai::{OpenAiClient, ReasoningEffortSupport},
-    Message, ModelClient, ModelError, ModelReply, ReasoningEffort, ReasoningRequest,
-    ResolvedRunOptions, RunOptions,
+    Message, ModelClient, ModelContextProfile, ModelError, ModelReply, ReasoningEffort,
+    ReasoningRequest, ResolvedRunOptions, RunOptions, TokenEstimate,
 };
 pub use taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 pub use taskmemo::envelope::{
@@ -32,8 +32,8 @@ pub use taskmemo::envelope::{
     TaskMemoPayload, SCHEMA_VERSION,
 };
 pub use taskmemo::taskline::{
-    ActionRecord, FsTaskLine, Journaled, ReplayReport, TaskEvent, TaskLine, TaskLineError,
-    TaskLineWarning, TaskView,
+    ActionRecord, FsTaskLine, Journaled, PartialDetail, ReplayReport, SeqRange, TaskEvent,
+    TaskLine, TaskLineError, TaskLineWarning, TaskView,
 };
 pub use taskmemo::{ContentBlock, ImageError, ImageSource, LoadError, TaskInput, ToolCall};
 pub use tools::host::{HostToolBroker, HostToolError, HostToolPoll};

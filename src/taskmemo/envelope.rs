@@ -5,7 +5,8 @@
 //! task directory.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD;
@@ -15,12 +16,13 @@ use thiserror::Error;
 
 use crate::taskmemo::detailbook::{DetailBook, DetailError, DetailRef, FsDetailBook};
 use crate::taskmemo::taskline::{
-    FsTaskLine, Journaled, TaskDirLease, TaskEvent, TaskLine, TaskLineError, TASKDIR_LOCK_FILE,
+    FsTaskLine, Journaled, TaskDirLease, TaskEvent, TaskLine, TaskLineError,
+    IMPORT_INCOMPLETE_FILE, TASKDIR_LOCK_FILE,
 };
 use crate::taskmemo::types::ImageSource;
 
-pub const SCHEMA_VERSION: u32 = 2;
-pub const SUPPORTED_SCHEMA_VERSIONS: &[u32] = &[1, 2];
+pub const SCHEMA_VERSION: u32 = 3;
+pub const SUPPORTED_SCHEMA_VERSIONS: &[u32] = &[1, 2, 3];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -248,6 +250,18 @@ pub fn load_taskmemo(
     let taskdir = taskdir.into();
     let lease = TaskDirLease::try_acquire(&taskdir)?;
     ensure_empty_dir(&taskdir)?;
+    let import_marker = taskdir.join(IMPORT_INCOMPLETE_FILE);
+    let mut marker = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&import_marker)
+        .map_err(|e| io_error(&import_marker, e))?;
+    marker
+        .write_all(b"taskmemo import is not complete\n")
+        .map_err(|e| io_error(&import_marker, e))?;
+    marker.sync_all().map_err(|e| io_error(&import_marker, e))?;
+    drop(marker);
+    sync_dir(&taskdir)?;
 
     // Details first: a journal entry must never point at a missing blob.
     let mut detailbook = FsDetailBook::new(&taskdir)?;
@@ -268,6 +282,9 @@ pub fn load_taskmemo(
             return Err(EnvelopeError::InvalidJournalSeq { index, seq });
         }
     }
+
+    fs::remove_file(&import_marker).map_err(|e| io_error(&import_marker, e))?;
+    sync_dir(&taskdir)?;
 
     Ok(LoadedTaskMemo {
         taskline,
@@ -355,6 +372,17 @@ fn io_error(path: &Path, source: std::io::Error) -> EnvelopeError {
     }
 }
 
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<(), EnvelopeError> {
+    let file = fs::File::open(dir).map_err(|e| io_error(dir, e))?;
+    file.sync_all().map_err(|e| io_error(dir, e))
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<(), EnvelopeError> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +427,7 @@ mod tests {
             call_id: "c1".into(),
             detail: detail.clone(),
             is_error: false,
+            partial: None,
         })
         .unwrap();
         line.append(TaskEvent::FinalAnswer {

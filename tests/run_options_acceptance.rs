@@ -54,6 +54,7 @@ fn resolve(options: &RunOptions) -> ResolvedRunOptions {
             ReasoningEffort::Medium => ReasoningRequest::Medium,
             ReasoningEffort::High => ReasoningRequest::High,
         },
+        context_profile: Default::default(),
     }
 }
 

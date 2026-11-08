@@ -54,6 +54,7 @@ struct ScriptModel {
     replies: Mutex<VecDeque<ModelReply>>,
     seen: Mutex<Vec<Vec<Message>>>,
     tools_seen: Mutex<Vec<Vec<ToolSpec>>>,
+    context_tokens: Option<u32>,
 }
 
 impl ScriptModel {
@@ -62,6 +63,16 @@ impl ScriptModel {
             replies: Mutex::new(replies.into()),
             seen: Mutex::new(Vec::new()),
             tools_seen: Mutex::new(Vec::new()),
+            context_tokens: None,
+        })
+    }
+
+    fn with_context(replies: Vec<ModelReply>, context_tokens: u32) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into()),
+            seen: Mutex::new(Vec::new()),
+            tools_seen: Mutex::new(Vec::new()),
+            context_tokens: Some(context_tokens),
         })
     }
 }
@@ -81,6 +92,24 @@ impl ModelClient for ScriptModel {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| ModelReply::text("done")))
+    }
+
+    fn resolve_run_options(
+        &self,
+        options: &crate::RunOptions,
+    ) -> Result<crate::ResolvedRunOptions, ModelError> {
+        let mut resolved = crate::ResolvedRunOptions {
+            model: None,
+            requested_reasoning_effort: options
+                .reasoning_effort
+                .unwrap_or(crate::ReasoningEffort::Auto),
+            reasoning_request: crate::ReasoningRequest::Omitted,
+            context_profile: Default::default(),
+        };
+        if let Some(tokens) = self.context_tokens {
+            resolved.context_profile.effective_context_tokens = tokens;
+        }
+        Ok(resolved)
     }
 }
 
@@ -773,6 +802,20 @@ fn create_returns_null_on_failure_and_creates_an_idle_engine() {
         "taskdir": temp.path().join("task").to_string_lossy(),
         "base_url": "http://127.0.0.1:1/v1",
         "model": "fake",
+        "context_profile": {
+            "effective_context_tokens": 16384,
+            "reserved_output_tokens": 2048,
+            "estimator_id": "default-v1",
+            "safety_margin_tokens": 256
+        },
+        "model_context_profiles": {
+            "fake": {
+                "effective_context_tokens": 32768,
+                "reserved_output_tokens": 4096,
+                "estimator_id": "fake-v1",
+                "safety_margin_tokens": 128
+            }
+        },
         "builtin_tools": false
     })
     .to_string();
@@ -1881,7 +1924,7 @@ fn submit_input_stores_inline_and_host_path_images_as_blobs() {
     let image_path = external.path().join("outside.png");
     std::fs::write(&image_path, b"path-image-bytes").unwrap();
 
-    let model = ScriptModel::new(vec![ModelReply::text("saw images")]);
+    let model = ScriptModel::with_context(vec![ModelReply::text("saw images")], 32_768);
     let mut boxed = cabi_engine(&taskdir, model.clone(), ToolRegistry::new());
     boxed.image_support = true;
     let engine = Box::into_raw(boxed);
