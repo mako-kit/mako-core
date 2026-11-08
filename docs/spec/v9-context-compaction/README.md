@@ -1,0 +1,202 @@
+# mako-core v9：Working View、上下文压缩与 FFI readiness wait
+
+> 状态：**设计待 review，尚未实现**。基线为 `845ba76`、27 个 C ABI 符号。
+> 顺序：P0 Working View + context compaction 先单独实现；P1 readiness wait 后续单独实现，不混成一个大提交。
+> 范围只在 `mako-core`；不修改 Maker/mako-app，不引入模型目录服务，不搬运外部 TS pipeline。
+
+## 1. 问题与目标
+
+当前 `hydrate` 每次从头遍历 TaskLine，并在形成 model messages 时读取全部历史 DetailBook blob、把历史图片编码成 base64；`MAX_INLINE_BYTES=256 KiB` 只限制单条工具结果，不能限制整次模型请求。长会话会同时放大内存、序列化和 provider context 风险，而且现在没有可恢复的摘要事实。
+
+P0 只做一条共享主线：TaskLine/DetailBook 继续是不可变事实源，新增统一 Working View renderer，按当前 run 的模型预算选择原始事实、持久化摘要和 detail 预览，再生成 model messages。原 journal/blob **不删除、不重写、不原地压缩**。
+
+P1 只补 C ABI 等待效率：保留全部 poll API，评估一个统一 readiness wait；不回调 JS/Dart/Go，不新增 sidecar，不让其他线程直接调用 engine/run 的 cancel、destroy 或 poll。
+
+BM25、向量检索、通用 memory service、跨任务知识库和应用 UI 均后置。
+
+## 2. 边界术语
+
+压缩规划只在完整语义边界切分：
+
+- **run**：从 `RunStarted` 开始，到对应 `RunFinished`。崩溃留下的 `FinalAnswer` 可按现有恢复规则视为已得出答案，但压缩器仍不得越过其后未落完的终态写入窗口。
+- **turn**：从 `TurnStarted(turn_id)` 开始，到下一条 `TurnStarted` 或 run 终态之前。最近 6 个“完整轮次”指已经闭合、且内部 batch 已闭合的 turn；当前 open turn 不计入这 6 个，而是强制保留。
+- **batch**：`AssistantAction` 加它声明的全部 tool calls，以及每个 call 对应的审批决定/`ToolResulted`。无 tool call 的 assistant batch 在 `AssistantAction` 落盘时闭合；有 tool call 的 batch 只有在所有 call 都有确定结果后才闭合。
+- `Steered` 位于两个 batch 之间，属于其后推进步的用户输入；不能被单独切走。
+
+任何仍有 pending tool call、待审批、取消/超时竞争或未完成写入的 batch 都是不可分割的 mandatory segment。压缩范围只能由闭合 run/turn/batch 组成，`covered_seq` 不得从 batch 中间开始或结束。
+
+## 3. 每个 run 的上下文预算
+
+### 3.1 Profile 与估算器
+
+`ModelClient` 按已经解析的 `ResolvedRunOptions` 提供一个冻结到 run 的 profile：
+
+```rust
+struct ModelContextProfile {
+    effective_context_tokens: u32,
+    reserved_output_tokens: u32,
+    estimator_id: String,
+    safety_margin_tokens: u32,
+}
+
+trait ModelClient {
+    fn context_profile(&self, run: &ResolvedRunOptions)
+        -> Result<ModelContextProfile, ModelError>;
+    fn estimate_request(&self, view: &WorkingViewDraft, tools: &[ToolSpec])
+        -> Result<TokenEstimate, ModelError>;
+}
+
+struct TokenEstimate {
+    estimated_tokens: u64,
+    uncertainty_tokens: u64,
+}
+```
+
+`effective_context_tokens` 是 core 采用的请求上限，不冒充 provider 公布的精确能力。host/provider adapter 可给模型特定 profile；模型切换必须重新 resolve profile，不能沿用上一 run 的窗口或 estimator。为保持现有 27 个入口可调用，旧 custom client 走明确标注为 compatibility guard 的默认值：effective window 8,192、output reserve 1,024、固定 safety 256。它只是 core 自限值，不声称是模型真实上限；真实模型更小时 host 必须显式下调。OpenAI-compatible/C ABI 后续增加可选显式 profile 配置，不能调用 `/models` 猜测。
+
+新 run 在 `RunStarted` 随已解析 model/effort 一起持久化完整 profile snapshot；stream/nonstream retry、后续 turn、export/load/resume 都使用该 snapshot。旧 journal 缺 profile 时才使用当前 adapter 的 compatibility/profile fallback，并在诊断中标记 legacy 来源，不能借用前一 run 的值。
+
+估算必须覆盖：system prompt、当前/历史 user/assistant/tool 文本、tool schema JSON、协议包装、图片估算成本、detail 预览和摘要。字符数、UTF-8 字节数或启发式图片成本只能作为 estimator 输入，**不得称为精确 token**。compatibility estimator 按 UTF-8/序列化 JSON 每 byte 计 1 token、每条 message 另加 32、每张无法精确估算的图片计 4,096，并把估算值的 10% 放入 `uncertainty_tokens`；这是有意偏大的 guard，不是 tokenizer。adapter 有真实 tokenizer/图片公式时可覆盖，但必须保留 estimator id 和误差说明。
+
+### 3.2 触发线与硬上限
+
+```text
+hard_input_budget = effective_context_tokens - reserved_output_tokens
+soft_trigger      = min(floor(effective_context_tokens * 0.70), hard_input_budget)
+estimated_upper   = estimated_tokens + uncertainty_tokens + safety_margin_tokens
+```
+
+- `estimated_upper >= soft_trigger` 时启动压缩规划；70% 是触发线，不是允许超发的硬线。
+- 任意 model request（正常推进、stream retry、摘要请求）发送前都必须满足 `estimated_upper <= hard_input_budget`。
+- profile 非法、输出预留不小于窗口、或 mandatory 内容本身超出 hard budget，运行以新增 machine reason `context_budget_exceeded` 明确失败；不能把 provider 的 `context_length_exceeded` 冒充 core 预算错误。
+- 最近 6 个完整 turn 是高优先保留项，不是突破 hard budget 的豁免。若 mandatory + 6 turns 超限，先按从旧到新的顺序减少可选 turn；mandatory 自身超限则失败。
+
+## 4. 统一 Working View renderer
+
+renderer 替代当前“先 hydrate 全历史，再截断”的路径，分两步但保持一个模块：
+
+1. **plan**：只读 TaskLine event 元数据、DetailRef 长度/kind、已落盘 compaction 元数据和 tool schemas；计算 segment 边界、估算成本与选取顺序，不加载历史 blob/base64。
+2. **materialize**：计划满足 hard budget 后，只读取最终选中的短文本、detail preview 和当前必须发送的图片；每次读取仍校验 DetailBook hash。
+
+每个 view 的固定优先级：
+
+1. system prompt 与 tool schemas；
+2. 当前 run 的 `RunStarted` goal/images；
+3. 当前 open turn、未完成 batch、pending tool calls 及其审批/结果语义；
+4. 最近最多 6 个闭合完整 turn；
+5. 覆盖更老闭合中段的最新有效 `ContextCompacted`；
+6. 预算仍有余量时，再补更老的完整原始 turn。
+
+“保留完整 turn/batch”指角色、call id、工具名、参数、结果状态和 detail ref 不被拆开；不意味着把大工具原文全部 inline。旧工具结果统一渲染为短 preview + `{key, bytes, kind}`，单条 inline 上限从 256 KiB 降为 **64 KiB**，renderer 可因总预算进一步缩短 preview。该单条限制不能替代总 request token budget。
+
+当前 goal 的图片是 mandatory；计划阶段先按 profile 估算图片成本，materialize 才读取 blob 并编码。图片本身无法合法放入 hard budget 时返回 `context_budget_exceeded`，不能静默删图。
+
+## 5. 持久化压缩事实
+
+TaskLine 追加两种事件；原事件和 DetailBook 内容不变：
+
+```rust
+ContextCompacted {
+    version: u32,
+    compaction_id: String,
+    for_run_id: String,
+    covered_seq: { start: u64, end: u64 }, // inclusive, only closed segments
+    summary: String,
+    source_detail_refs: Vec<DetailRef>,
+    estimator_id: String,
+    summary_generation: u32,
+}
+
+ContextCompactionFailed {
+    for_run_id: String,
+    candidate_seq: { start: u64, end: u64 },
+    reason: String,
+    fallback: "existing_summary" | "reduced_recent_turns" | "none",
+}
+```
+
+流程是：确定闭合 candidate range → 用当前 run 已冻结的 model/provider/key/profile 发一个 `tools=[]` 的内部摘要请求，并经过同一 hard budget 规则 → **先 append/fsync `ContextCompacted`** → 重放并选中该记录 → 才把 summary 放进下一次 model request。摘要生成后、append 前崩溃等价“没有摘要”，恢复时可重试；append 成功后崩溃，resume 直接使用记录，不要求 LLM 再生成逐字相同文本。
+
+恢复选择是确定性的：只接受支持的 version、闭合且没有跨 batch 的 range；在最新 6-turn 起点之前，优先选择 `covered_seq.end` 最大者，同 end 取 journal seq 最新者。summary 只是 Working View 的派生事实，不取代其覆盖的原始事实；export/load 携带这些事件和引用，旧 journal 没有 compaction event 时照常读取，并在下一次需要请求时按预算生成。可确定复现的是“记录事实 + 已持久化 summary + profile/estimator/tool schema”渲染出的 view，不是重新调用 LLM 得到逐字相同 summary。
+
+### 5.1 防止摘要无限失真
+
+后续摘要不能只把旧 summary 当唯一事实源。每条记录必须指回原始 `covered_seq` 和 detail refs。P0 的摘要构建最多两级：按闭合 turn 把**原始 journal 文本 + 有界 detail preview/ref**分块生成 leaf，再做一次 reducer；下一次扩大覆盖范围时从原始事实重新构建，不把已持久化 summary 继续滚动总结。若两级请求仍放不进摘要预算，就缩小本次 covered range 或明确失败，不继续增加 summary-of-summary 深度。
+
+这比滚动摘要更耗 IO/请求，但事实来源稳定、可测试，也不需要先造通用检索框架。BM25/向量召回后置。
+
+## 6. `mako__core__detail_get`
+
+压缩后模型仍可按引用取回原文。core 注册一个保留命名空间的只读事实工具：
+
+```json
+{
+  "name": "mako__core__detail_get",
+  "arguments": {"key": "sha256", "offset": 0, "limit": 16384}
+}
+```
+
+- 它是 `ToolExecution::InProcess + ToolEffect::ReadOnly` 的 TaskMemo 事实读取能力，不属于 `provider=mako-tools` 的宿主能力，不读取任意 path，也不把 read_file、OS sandbox 或 system-tools 带回 core。host manifest 不能覆盖 `mako__core__*`。
+- key 必须出现在当前已加载 TaskMemo 的 TaskLine/manifest/有效 compaction provenance 中；仅格式合法或 blob 碰巧存在不构成授权。跨 task key、未知 key 均拒绝。
+- `offset`/`limit` 单位是**原始字节**；offset 为 `u64`，limit > 0。单次序列化结果最多 64 KiB，core 可为 JSON/base64 包装和剩余 token budget 下调实际读取长度，并返回 `next_offset`、`eof`、`total_bytes`、`applied_bytes`。
+- slice 是合法 UTF-8 时返回 `encoding=utf8,text`；否则返回 `encoding=base64,data`。byte offset 可以落在 UTF-8 code point 中间，此时自然走 base64，不偷偷移动 offset。
+- 读取时以流式 SHA-256 校验完整 blob，再 seek/read slice；内存不加载整 blob。校验成功可在 engine 生命周期内按 key 缓存，文件变化则重新校验。hash 不符返回 corrupt，不返回部分数据。
+- 单次 64 KiB 不是无限 page-in 许可。每个 run 的 detail_get 结果都进入 Working View 总预算；另设累计 page-in 预算（默认占 hard input budget 的 25%，可下调）。超额返回 `context_budget_exceeded`，不能靠连续分页把窗口顶爆。
+
+## 7. 压缩失败与降级
+
+- 摘要请求超时/provider 失败/解析失败时先 append `ContextCompactionFailed`，原日志保持可用。
+- 若已有有效 persisted summary，可继续用它；否则 renderer 可减少“最近 6 turn”中的最老可选 turn，生成一个更小但仍包含全部 mandatory 状态的合法 view，并在 failure 记录中写 `reduced_recent_turns`。
+- 不得丢 system、当前 goal、当前 open turn、未完成 batch、pending call/审批/结果语义。无法在 hard budget 内保留这些内容时以 `context_budget_exceeded` 结束，不发送非法请求。
+- provider 拒绝正常请求仍按现有 provider 错误映射；core 不因 context error 自动删参数、删工具调用或重复执行副作用。
+
+## 8. P1：统一 readiness wait（后续独立提交）
+
+### 8.1 第一阶段形态
+
+保留 `mako_poll_event`、`mako_poll_host_tool`、`mako_next_run` 和 queue snapshot 全部语义。拟追加一个 level-triggered wait（名字/常量在实现 review 时再进 ABI freeze）：
+
+```c
+int32_t mako_wait_ready(
+    MakoEngine *engine,
+    MakoRun *run_or_null,
+    uint32_t timeout_ms,       // 0..250, no infinite wait in phase 1
+    uint32_t *out_ready_flags  // RUN_EVENT | HOST_TOOL | NEXT_RUN | RUN_CLOSED
+);
+```
+
+它只能由 engine/run 的**同一 owner OS 线程**调用。ready 只是提示，数据仍由既有 poll/drain API 取走；因此旧 27-symbol consumer 完全不变，新 consumer 可选择 wait 后 drain。
+
+core 内部使用一个跨平台 `Mutex + Condvar + generation` readiness notifier；event enqueue/close、host-tool call/cancel enqueue、auto-run enqueue 都递增 generation 并 notify。wait 不持有 engine/taskline/broker 锁：先计算 level flags，空则按 generation 等待，醒来后重新计算。这样 arrival 发生在“检查空”与“进入 wait”之间也不会丢；spurious wake 合法。单 owner 保证没有第二个 consumer 抢 drain，poll 仍可能因竞态返回 EMPTY，调用方回到 wait 即可。
+
+C ABI 创建的 Tokio runtime 是 multi-thread；owner 线程阻塞在 Condvar 时，model、tool、timeout 和 finalize task 仍在 runtime worker 上推进并触发 notifier。不能用 `Runtime::block_on` 占住唯一 current-thread runtime；Rust API 继续使用现有 async receiver，不强制走 C wait。
+
+### 8.2 UI 命令、超时与生命周期
+
+phase 1 不新增跨线程 engine command API。UI/JS/Dart/Go 把 cancel/decide/host completion 放入**宿主自己的线程安全命令队列**；owner thread 最迟在 250 ms wait timeout 后先 drain 该队列，再在 owner thread 调现有 `mako_cancel` / `mako_decide` / `mako_complete_host_tool`。core readiness 到达会更早唤醒。
+
+这是“阻塞等待 + 有界 timeout”，**不是完全无轮询**：core 事件通常即时，纯 UI 命令的最坏响应延迟为 host 选择的 timeout（上限 250 ms）。优点是只增一个跨平台抽象，不提前引入 eventfd、Windows HANDLE、回调或 sidecar；若 250 ms 不能满足应用，第二阶段再设计独立、线程安全、与 engine 生命周期解耦的 wake token，而不是放宽 engine handle 线程规则。
+
+wait 期间其他线程不得调用 engine/run 的 cancel、poll、destroy；也不得销毁 waiter 正在引用的句柄。关闭顺序仍是：UI 入宿主命令队列 → owner wait 返回/超时 → owner cancel → drain 到终态/CLOSED → owner destroy run → owner destroy engine。`RUN_CLOSED` 为 level 状态，终态队列排空后仍可观察；destroy 后任何 wait 都是未定义的句柄误用，不靠 core 猜测恢复。
+
+## 9. 定向验收
+
+只用 fake model/fake endpoint，不调用付费服务、不截图、不跑 GUI：
+
+- 极小 context profile：70% 触发，hard budget 永不超发，估算误差/safety margin 可观测；
+- 数百 turn + 大工具结果：renderer 不先加载全部 blob/base64，单条 preview ≤64 KiB，总预算生效；
+- tool batch 边界：有 pending call/审批的 batch 不切分、不摘要、不重复副作用；
+- detail_get：授权 key 分页、UTF-8/base64、byte offset、EOF、hash corruption、跨 task 拒绝和累计 page-in 限额；
+- 摘要失败和崩溃窗口：append 前恢复可重试，append 后恢复复用已落盘 summary，fallback 有记录；
+- export/load/resume：compaction 事件、provenance 与 deterministic renderer 选择一致；旧 journal 兼容；
+- 相邻 run 切换模型/profile：每个 run 用自身冻结 budget/estimator，不继承上一 run；
+- readiness：事件、host tool、auto-run、terminal/closed 唤醒；检查/等待与 ready/drain 竞态；owner 阻塞时 Tokio 仍推进；UI command 最坏延迟不超过配置 timeout；销毁顺序不回归。
+
+## 10. 实现门禁与提交边界
+
+review 放行后按两个提交推进：
+
+1. `feat(core): add budgeted working view compaction`：renderer、profile/estimator、TaskEvent、64 KiB preview、detail_get、恢复和定向测试；不改 C wait。
+2. `feat(cabi): add readiness wait`：只追加 wait 符号/常量、notifier 与 C consumer/竞态测试；不夹带 compaction 行为变化。
+
+两项都必须保持既有 27 个符号签名和 poll 行为；任何新增符号只追加。每项分别通过相关 library/acceptance、ABI manifest、真实 C consumer、clippy `-D warnings`、format 和 `git diff --check`。
