@@ -17,7 +17,7 @@
   `mako_poll_host_tool()` 单独拉取。
 - 除 `mako_last_error()` 外所有函数不 panic 穿越 FFI：panic 转 `MAKO_ERR_PANIC` 并写 last_error。
 
-## 2. 符号表（23 个，v3 冻结 + v6/v8/host-tools 增量）
+## 2. 符号表（25 个，v3 冻结 + v6/v8/host-tools/explicit-key 增量）
 
 | # | 符号 | 签名 | 归属 |
 |---|------|------|------|
@@ -44,6 +44,8 @@
 | 21 | `mako_register_host_tools` | `int32_t(MakoEngine*, const uint8_t*, size_t)` | host-tools |
 | 22 | `mako_poll_host_tool` | `int32_t(MakoEngine*, uint8_t*, size_t, size_t*)` | host-tools |
 | 23 | `mako_complete_host_tool` | `int32_t(MakoEngine*, const uint8_t*, size_t, const uint8_t*, size_t)` | host-tools |
+| 24 | `mako_engine_create_with_api_key` | `int32_t(const uint8_t*, size_t, const uint8_t*, size_t, MakoEngine**)` | explicit-key |
+| 25 | `mako_load_with_api_key` | `int32_t(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, MakoEngine**)` | explicit-key |
 
 缓冲区约定（poll / export / queue_snapshot / last_error）：缓冲区过小 → 不拷字节、
 `*out_len` 写所需长度、返回 BUFFER_TOO_SMALL；允许 `buf = NULL, cap = 0` 做长度查询。
@@ -77,8 +79,7 @@
 
 字段 schema 以 `include/mako_core.h` 注释为准，此处只冻结约束：
 
-- 密钥（API key、MCP 凭据）**只从环境变量读取**，绝不进 config JSON；
-  `mcp_servers[].env` 只接受变量名，缺失即装配期失败。
+- 旧 create/load 的 API key 与 MCP 凭据仍只从环境变量读取；显式-key 两个入口只使用独立的 key bytes，完全不读取或回退到进程环境，因此要求 `mcp_servers[].env` 为空。两种路径都绝不把凭证写进 config JSON；旧入口的 `mcp_servers[].env` 只接受变量名，缺失即装配期失败。
 - 未知字段被忽略（前向兼容）；已定义字段的类型与语义不可变。
 - 图片输入二进制帧（`u32` 数量 + 逐项 `u8` kind / `u16` mime / `u32` data 长度前缀）冻结；
   上限 16 张、单张 8 MiB、合计 32 MiB。

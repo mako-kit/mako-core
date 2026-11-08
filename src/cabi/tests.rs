@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -664,6 +666,96 @@ fn read_last_error() -> String {
     String::from_utf8(bytes).unwrap()
 }
 
+struct CapturedHttpRequest {
+    authorization: String,
+    body: String,
+}
+
+fn local_stream_server(
+    request_count: usize,
+) -> (
+    String,
+    mpsc::Receiver<CapturedHttpRequest>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        for _ in 0..request_count {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = Vec::new();
+            let (header_end, content_length) = loop {
+                let mut chunk = [0u8; 4096];
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0, "request closed before headers completed");
+                bytes.extend_from_slice(&chunk[..count]);
+                let Some(header_end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                break (header_end, content_length);
+            };
+            let body_start = header_end + 4;
+            while bytes.len() < body_start + content_length {
+                let mut chunk = [0u8; 4096];
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0, "request closed before body completed");
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+            let authorization = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_owned())
+                })
+                .expect("request must carry an Authorization header");
+            let body =
+                String::from_utf8(bytes[body_start..body_start + content_length].to_vec()).unwrap();
+            sender
+                .send(CapturedHttpRequest {
+                    authorization,
+                    body,
+                })
+                .unwrap();
+
+            let response_body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    (format!("http://{address}/v1"), receiver, handle)
+}
+
+const TEST_HOST_MANIFEST: &[u8] = br#"{
+  "schema_version": 1,
+  "provider": "mako-tools",
+  "tools": [{
+    "name": "test__inspect",
+    "description": "Inspect fake state",
+    "input_schema": {"type": "object"},
+    "effect": "read_only",
+    "timeout_ms": 1000
+  }]
+}"#;
+
 #[test]
 fn create_returns_null_on_failure_and_creates_an_idle_engine() {
     set_test_api_key();
@@ -691,6 +783,253 @@ fn create_returns_null_on_failure_and_creates_an_idle_engine() {
     assert!(!engine.is_null());
     assert_eq!(mako_task_status(engine), MAKO_STATUS_IDLE);
     mako_engine_destroy(engine);
+}
+
+#[test]
+fn explicit_api_key_validation_is_stable_and_never_falls_back_to_the_environment() {
+    set_test_api_key();
+    let temp = TempDir::new().unwrap();
+    let config = json!({
+        "taskdir": temp.path().join("task").to_string_lossy(),
+        "base_url": "http://127.0.0.1:1/v1",
+        "model": "fake",
+        "builtin_tools": false
+    })
+    .to_string();
+
+    let cases: &[(*const u8, usize, &str)] = &[
+        (
+            ptr::null(),
+            0,
+            "api_key must not be empty or whitespace-only",
+        ),
+        (
+            b" \t\n".as_ptr(),
+            3,
+            "api_key must not be empty or whitespace-only",
+        ),
+        (
+            ptr::null(),
+            1,
+            "api_key pointer is null with non-zero length",
+        ),
+        ([0xff].as_ptr(), 1, "api_key is not valid UTF-8"),
+    ];
+    for &(key_ptr, key_len, expected) in cases {
+        let mut engine = std::ptr::NonNull::<MakoEngine>::dangling().as_ptr();
+        assert_eq!(
+            mako_engine_create_with_api_key(
+                config.as_ptr(),
+                config.len(),
+                key_ptr,
+                key_len,
+                &mut engine,
+            ),
+            MAKO_ERR_INVALID_ARG
+        );
+        assert!(engine.is_null());
+        assert_eq!(read_last_error(), expected);
+
+        engine = std::ptr::NonNull::<MakoEngine>::dangling().as_ptr();
+        assert_eq!(
+            mako_load_with_api_key(
+                config.as_ptr(),
+                config.len(),
+                b"{}".as_ptr(),
+                2,
+                key_ptr,
+                key_len,
+                &mut engine,
+            ),
+            MAKO_ERR_INVALID_ARG
+        );
+        assert!(engine.is_null());
+        assert_eq!(read_last_error(), expected);
+    }
+
+    let secret = b"last-error-secret";
+    let mut engine = std::ptr::NonNull::<MakoEngine>::dangling().as_ptr();
+    assert_eq!(
+        mako_engine_create_with_api_key(
+            b"{not-json".as_ptr(),
+            b"{not-json".len(),
+            secret.as_ptr(),
+            secret.len(),
+            &mut engine,
+        ),
+        MAKO_ERR_INVALID_ARG
+    );
+    assert!(engine.is_null());
+    assert!(!read_last_error().contains(std::str::from_utf8(secret).unwrap()));
+
+    let mcp_env_config = json!({
+        "taskdir": temp.path().join("mcp-task").to_string_lossy(),
+        "base_url": "http://127.0.0.1:1/v1",
+        "model": "fake",
+        "builtin_tools": false,
+        "mcp_servers": [{
+            "name": "demo",
+            "command": "never-started",
+            "env": ["PATH"]
+        }]
+    })
+    .to_string();
+    engine = std::ptr::NonNull::<MakoEngine>::dangling().as_ptr();
+    assert_eq!(
+        mako_engine_create_with_api_key(
+            mcp_env_config.as_ptr(),
+            mcp_env_config.len(),
+            b"explicit".as_ptr(),
+            8,
+            &mut engine,
+        ),
+        MAKO_ERR_INVALID_ARG
+    );
+    assert!(engine.is_null());
+    assert!(read_last_error().contains("do not read process environment"));
+    assert_eq!(std::env::var("MAKO_API_KEY").unwrap(), "test-api-key");
+}
+
+#[test]
+fn explicit_create_and_load_isolate_copied_keys_across_concurrent_engines() {
+    set_test_api_key();
+    let temp = TempDir::new().unwrap();
+    let source = Box::into_raw(cabi_engine(
+        &temp.path().join("source"),
+        ScriptModel::new(vec![ModelReply::text("source answer")]),
+        ToolRegistry::new(),
+    ));
+    let mut source_run = ptr::null_mut();
+    assert_eq!(
+        mako_submit(source, b"source".as_ptr(), 6, &mut source_run),
+        MAKO_OK
+    );
+    drain_until_closed(source_run);
+    mako_run_destroy(source_run);
+    let envelope = export_envelope(source);
+    mako_engine_destroy(source);
+
+    let (base_url, requests, server) = local_stream_server(2);
+    let create_key = "explicit-create-key-1".to_owned();
+    let load_key = "explicit-load-key-2".to_owned();
+    let create_config = json!({
+        "taskdir": temp.path().join("created").to_string_lossy(),
+        "base_url": base_url,
+        "model": "fake",
+        "builtin_tools": false
+    })
+    .to_string();
+    let load_config = json!({
+        "taskdir": temp.path().join("loaded").to_string_lossy(),
+        "base_url": base_url,
+        "model": "fake",
+        "builtin_tools": false
+    })
+    .to_string();
+    assert!(!create_config.contains(&create_key));
+    assert!(!load_config.contains(&load_key));
+
+    let create_key_for_thread = create_key.clone();
+    let create = thread::spawn(move || {
+        let mut key_bytes = create_key_for_thread.as_bytes().to_vec();
+        let mut engine = ptr::null_mut();
+        assert_eq!(
+            mako_engine_create_with_api_key(
+                create_config.as_ptr(),
+                create_config.len(),
+                key_bytes.as_ptr(),
+                key_bytes.len(),
+                &mut engine,
+            ),
+            MAKO_OK
+        );
+        key_bytes.fill(b'x');
+        assert_eq!(
+            mako_register_host_tools(
+                engine,
+                TEST_HOST_MANIFEST.as_ptr(),
+                TEST_HOST_MANIFEST.len()
+            ),
+            MAKO_OK
+        );
+        let mut run = ptr::null_mut();
+        assert_eq!(
+            mako_submit(engine, b"create".as_ptr(), 6, &mut run),
+            MAKO_OK
+        );
+        let events = serde_json::to_string(&drain_until_closed(run)).unwrap();
+        mako_run_destroy(run);
+        let exported = export_envelope(engine);
+        mako_engine_destroy(engine);
+        (events, exported)
+    });
+
+    let load_key_for_thread = load_key.clone();
+    let load = thread::spawn(move || {
+        let mut key_bytes = load_key_for_thread.as_bytes().to_vec();
+        let mut engine = ptr::null_mut();
+        assert_eq!(
+            mako_load_with_api_key(
+                load_config.as_ptr(),
+                load_config.len(),
+                envelope.as_ptr(),
+                envelope.len(),
+                key_bytes.as_ptr(),
+                key_bytes.len(),
+                &mut engine,
+            ),
+            MAKO_OK
+        );
+        key_bytes.fill(b'y');
+        assert_eq!(
+            mako_register_host_tools(
+                engine,
+                TEST_HOST_MANIFEST.as_ptr(),
+                TEST_HOST_MANIFEST.len()
+            ),
+            MAKO_OK
+        );
+        let mut run = ptr::null_mut();
+        assert_eq!(
+            mako_continue_task(engine, b"continue".as_ptr(), 8, &mut run),
+            MAKO_OK
+        );
+        let events = serde_json::to_string(&drain_until_closed(run)).unwrap();
+        mako_run_destroy(run);
+        let exported = export_envelope(engine);
+        mako_engine_destroy(engine);
+        (events, exported)
+    });
+
+    let create_artifacts = create.join().unwrap();
+    let load_artifacts = load.join().unwrap();
+    server.join().unwrap();
+    let captured: Vec<_> = requests.try_iter().collect();
+    assert_eq!(captured.len(), 2);
+    let mut authorizations: Vec<_> = captured
+        .iter()
+        .map(|request| request.authorization.as_str())
+        .collect();
+    authorizations.sort_unstable();
+    assert_eq!(
+        authorizations,
+        [format!("Bearer {create_key}"), format!("Bearer {load_key}")]
+    );
+    for request in &captured {
+        assert!(request.body.contains("test__inspect"));
+        assert!(!request.body.contains(&create_key));
+        assert!(!request.body.contains(&load_key));
+    }
+    for artifact in [
+        create_artifacts.0,
+        create_artifacts.1,
+        load_artifacts.0,
+        load_artifacts.1,
+    ] {
+        assert!(!artifact.contains(&create_key));
+        assert!(!artifact.contains(&load_key));
+    }
+    assert_eq!(std::env::var("MAKO_API_KEY").unwrap(), "test-api-key");
 }
 
 #[test]

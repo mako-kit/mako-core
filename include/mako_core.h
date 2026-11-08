@@ -130,6 +130,25 @@ int32_t mako_engine_create(const uint8_t *config_json,
                            MakoEngine **out_engine);
 
 /*
+ * Create an engine with an explicit per-engine API key. api_key must be
+ * non-empty UTF-8 containing at least one non-whitespace character. The bytes
+ * are borrowed only for this call and copied into the engine on success.
+ *
+ * This entry point does not read, write, or fall back to process environment.
+ * Therefore mcp_servers[].env must be empty when using this entry point. The
+ * key is model transport state only: it is not added to config, prompts,
+ * events, tools, TaskMemo exports, logs, or diagnostics. Concurrent engines
+ * may use different keys when each remains on its owning OS thread.
+ *
+ * On failure, returns a negative code and writes NULL to *out_engine.
+ */
+int32_t mako_engine_create_with_api_key(const uint8_t *config_json,
+                                        size_t config_len,
+                                        const uint8_t *api_key,
+                                        size_t api_key_len,
+                                        MakoEngine **out_engine);
+
+/*
  * Load a TaskMemo envelope JSON into an empty target taskdir. The config uses
  * the same schema as mako_engine_create(). Images already present in the
  * TaskMemo are accepted; image input entry points are not part of this ABI.
@@ -141,6 +160,21 @@ int32_t mako_load(const uint8_t *config_json,
                   const uint8_t *envelope_json,
                   size_t envelope_len,
                   MakoEngine **out_engine);
+
+/*
+ * Load a TaskMemo envelope using an explicit per-engine API key. The API-key
+ * validation, ownership, isolation, and environment rules are identical to
+ * mako_engine_create_with_api_key().
+ *
+ * On failure, returns a negative code and writes NULL to *out_engine.
+ */
+int32_t mako_load_with_api_key(const uint8_t *config_json,
+                               size_t config_len,
+                               const uint8_t *envelope_json,
+                               size_t envelope_len,
+                               const uint8_t *api_key,
+                               size_t api_key_len,
+                               MakoEngine **out_engine);
 
 void mako_engine_destroy(MakoEngine *engine);
 void mako_run_destroy(MakoRun *run);

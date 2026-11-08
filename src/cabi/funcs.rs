@@ -156,7 +156,7 @@ fn reject_legacy_system_config(config: &CabiConfig) -> CabiResult<()> {
     Ok(())
 }
 
-fn capability_spec(config: &CabiConfig) -> CabiResult<CapabilitySpec> {
+fn capability_spec(config: &CabiConfig, read_process_env: bool) -> CabiResult<CapabilitySpec> {
     let mut spec = CapabilitySpec {
         skill_dir: config.skill_dir.as_ref().map(PathBuf::from),
         ..CapabilitySpec::default()
@@ -190,6 +190,12 @@ fn capability_spec(config: &CabiConfig) -> CabiResult<CapabilitySpec> {
             None => None,
         };
         let mut env = Vec::with_capacity(server.env.len());
+        if !read_process_env && !server.env.is_empty() {
+            return Err(CabiError::invalid(format!(
+                "config.mcp_servers[{}].env must be empty for explicit API-key entry points because they do not read process environment",
+                server.name
+            )));
+        }
         for name in &server.env {
             if name.trim().is_empty() || name.contains('=') {
                 return Err(CabiError::invalid(format!(
@@ -235,7 +241,11 @@ struct BaseEngineParts {
     policy: Arc<dyn ToolPolicy>,
 }
 
-fn build_parts(config: &CabiConfig) -> CabiResult<BaseEngineParts> {
+fn build_parts(
+    config: &CabiConfig,
+    api_key: String,
+    read_process_env: bool,
+) -> CabiResult<BaseEngineParts> {
     let mut engine_config = EngineConfig::new(PathBuf::from(&config.taskdir));
     let approval_mode = config
         .approval_mode
@@ -284,18 +294,12 @@ fn build_parts(config: &CabiConfig) -> CabiResult<BaseEngineParts> {
         engine_config.decision_timeout = Duration::from_millis(timeout_ms);
     }
 
-    let api_key = env::var("MAKO_API_KEY")
-        .map_err(|_| CabiError::invalid("missing MAKO_API_KEY in environment"))?;
-    if api_key.trim().is_empty() {
-        return Err(CabiError::invalid("MAKO_API_KEY must not be empty"));
-    }
-
     let client = OpenAiClient::new(config.base_url.clone(), api_key, config.model.clone())
         .with_image_support(config.image_support)
         .with_timeout(engine_config.model_timeout);
     let model: Arc<dyn ModelClient> = Arc::new(client);
     let tools = ToolRegistry::new();
-    let capabilities = capability_spec(config)?;
+    let capabilities = capability_spec(config, read_process_env)?;
     Ok(BaseEngineParts {
         engine_config,
         model,
@@ -347,8 +351,24 @@ pub(crate) struct EngineParts {
     pub(crate) policy: Arc<dyn ToolPolicy>,
 }
 
+#[cfg(test)]
 pub(crate) fn build_engine_parts(
     config_json: &str,
+    rt: &Runtime,
+    connector: &dyn McpConnector,
+) -> CabiResult<EngineParts> {
+    let api_key = env::var("MAKO_API_KEY")
+        .map_err(|_| CabiError::invalid("missing MAKO_API_KEY in environment"))?;
+    if api_key.trim().is_empty() {
+        return Err(CabiError::invalid("MAKO_API_KEY must not be empty"));
+    }
+    build_engine_parts_with_api_key(config_json, api_key, true, rt, connector)
+}
+
+fn build_engine_parts_with_api_key(
+    config_json: &str,
+    api_key: String,
+    read_process_env: bool,
     rt: &Runtime,
     connector: &dyn McpConnector,
 ) -> CabiResult<EngineParts> {
@@ -359,7 +379,7 @@ pub(crate) fn build_engine_parts(
         tools,
         capabilities,
         policy,
-    } = build_parts(&config)?;
+    } = build_parts(&config, api_key, read_process_env)?;
     let base_prompt = engine_config.system_prompt.clone();
     let assembled: AssembledCapabilities = rt
         .block_on(assemble_with(
@@ -385,11 +405,14 @@ pub(crate) fn build_engine_parts(
 
 fn create_engine_with(
     config_json: &str,
+    api_key: String,
+    read_process_env: bool,
     out_engine: *mut *mut MakoEngine,
     connector: &dyn McpConnector,
 ) -> CabiResult<()> {
     let rt = build_runtime()?;
-    let parts = build_engine_parts(config_json, &rt, connector)?;
+    let parts =
+        build_engine_parts_with_api_key(config_json, api_key, read_process_env, &rt, connector)?;
     let engine = Engine::new_with_policy(
         parts.engine_config,
         parts.model,
@@ -409,17 +432,22 @@ fn create_engine_with(
 }
 
 fn create_engine(config_json: &str, out_engine: *mut *mut MakoEngine) -> CabiResult<()> {
-    create_engine_with(config_json, out_engine, &StdioConnector)
+    parse_config(config_json)?;
+    let api_key = legacy_api_key()?;
+    create_engine_with(config_json, api_key, true, out_engine, &StdioConnector)
 }
 
 fn load_engine_with(
     config_json: &str,
     envelope_json: &str,
+    api_key: String,
+    read_process_env: bool,
     out_engine: *mut *mut MakoEngine,
     connector: &dyn McpConnector,
 ) -> CabiResult<()> {
     let rt = build_runtime()?;
-    let parts = build_engine_parts(config_json, &rt, connector)?;
+    let parts =
+        build_engine_parts_with_api_key(config_json, api_key, read_process_env, &rt, connector)?;
     let engine = Engine::load_json_with_policy(
         parts.engine_config,
         parts.model,
@@ -444,7 +472,41 @@ fn load_engine(
     envelope_json: &str,
     out_engine: *mut *mut MakoEngine,
 ) -> CabiResult<()> {
-    load_engine_with(config_json, envelope_json, out_engine, &StdioConnector)
+    parse_config(config_json)?;
+    let api_key = legacy_api_key()?;
+    load_engine_with(
+        config_json,
+        envelope_json,
+        api_key,
+        true,
+        out_engine,
+        &StdioConnector,
+    )
+}
+
+fn legacy_api_key() -> CabiResult<String> {
+    let api_key = env::var("MAKO_API_KEY")
+        .map_err(|_| CabiError::invalid("missing MAKO_API_KEY in environment"))?;
+    if api_key.trim().is_empty() {
+        return Err(CabiError::invalid("MAKO_API_KEY must not be empty"));
+    }
+    Ok(api_key)
+}
+
+fn explicit_api_key(ptr: *const u8, len: usize) -> CabiResult<String> {
+    if len != 0 && ptr.is_null() {
+        return Err(CabiError::invalid(
+            "api_key pointer is null with non-zero length",
+        ));
+    }
+    let api_key =
+        read_utf8(ptr, len).map_err(|_| CabiError::invalid("api_key is not valid UTF-8"))?;
+    if api_key.trim().is_empty() {
+        return Err(CabiError::invalid(
+            "api_key must not be empty or whitespace-only",
+        ));
+    }
+    Ok(api_key)
 }
 
 fn store_run(
@@ -957,6 +1019,25 @@ pub extern "C" fn mako_engine_create(
 }
 
 #[no_mangle]
+pub extern "C" fn mako_engine_create_with_api_key(
+    config_ptr: *const u8,
+    config_len: usize,
+    api_key_ptr: *const u8,
+    api_key_len: usize,
+    out_engine: *mut *mut MakoEngine,
+) -> i32 {
+    ffi_guard(|| {
+        result_to_code(init_out_engine(out_engine).and_then(|()| {
+            read_utf8(config_ptr, config_len).and_then(|config| {
+                explicit_api_key(api_key_ptr, api_key_len).and_then(|api_key| {
+                    create_engine_with(&config, api_key, false, out_engine, &StdioConnector)
+                })
+            })
+        }))
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn mako_load(
     config_ptr: *const u8,
     config_len: usize,
@@ -969,6 +1050,36 @@ pub extern "C" fn mako_load(
             read_utf8(config_ptr, config_len).and_then(|config| {
                 read_utf8(envelope_ptr, envelope_len)
                     .and_then(|envelope| load_engine(&config, &envelope, out_engine))
+            })
+        }))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mako_load_with_api_key(
+    config_ptr: *const u8,
+    config_len: usize,
+    envelope_ptr: *const u8,
+    envelope_len: usize,
+    api_key_ptr: *const u8,
+    api_key_len: usize,
+    out_engine: *mut *mut MakoEngine,
+) -> i32 {
+    ffi_guard(|| {
+        result_to_code(init_out_engine(out_engine).and_then(|()| {
+            read_utf8(config_ptr, config_len).and_then(|config| {
+                read_utf8(envelope_ptr, envelope_len).and_then(|envelope| {
+                    explicit_api_key(api_key_ptr, api_key_len).and_then(|api_key| {
+                        load_engine_with(
+                            &config,
+                            &envelope,
+                            api_key,
+                            false,
+                            out_engine,
+                            &StdioConnector,
+                        )
+                    })
+                })
             })
         }))
     })

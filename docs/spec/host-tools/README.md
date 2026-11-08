@@ -1,6 +1,6 @@
 # mako-core 宿主工具接缝
 
-> 状态：宿主工具接缝已在 `d5f7ae3` 落地并冻结为 23 个 C ABI 符号；第 9 节的“纯 core + 系统适配包”拆分已实现。本文不改 agent 循环，不承载 CAD/CAM、工程或设备业务。
+> 状态：宿主工具接缝已在 `d5f7ae3` 落地；第 9 节的“纯 core + 系统适配包”拆分已实现；第 10 节又以两个追加入口把 C ABI 扩为 25 个符号。本文不改 agent 循环，不承载 CAD/CAM、工程或设备业务。
 
 ## 1. 场景与范围
 
@@ -21,7 +21,7 @@ Cavo 的 Qt 宿主在本地调用 `mako-core`：同一任务支持模型流式�
 | 项目 | `d5f7ae3` 现状 | 后续拆分约束 |
 | --- | --- | --- |
 | 工具抽象 | `Tool` 提供 spec/effect/execution/async execute，`HostTool` 复用 registry 和循环 | 保留通用契约，不造第二套循环 |
-| C ABI | 23 个符号已冻结；core 不回调宿主，事件和宿主请求都只拉取 | 拆分不得改名、改签名或改变 register/poll/complete 语义 |
+| C ABI | 25 个符号已冻结；core 不回调宿主，事件和宿主请求都只拉取 | 拆分不得改名、改签名或改变 register/poll/complete 语义 |
 | 模型交互 | OpenAI-compatible client 已支持流式文本和显式图片能力 | 直接复用 |
 | 多轮与取消 | submit/continue/resume/steer/queue/cancel 已闭环，取消会传到待执行宿主请求 | 直接复用 |
 | 内置执行 | `d5f7ae3` 中 read/write/http/shell 依 effect 走进程内或 `mako-worker`；平台选择集中在 tools/sandbox | 第 9 节将其整体迁到 `mako-system-tools`；Cavo 始终关闭内置工具，外部能力走 `mako-tools` |
@@ -54,7 +54,7 @@ Qt core bridge thread
 
 ### 4.1 追加符号
 
-名称已由 `tests/abi_manifest.rs` 锁定；全部 23 个符号不得改签名、改返回值或改语义。
+名称已由 `tests/abi_manifest.rs` 锁定；全部 25 个符号不得改签名、改返回值或改语义。
 
 ```c
 int32_t mako_register_host_tools(
@@ -181,7 +181,7 @@ int32_t mako_complete_host_tool(
 
 验收以 fake host executor 完成，不依赖 Qt、真实模型、shell 或 stdio 子进程：
 
-- 23 个 C ABI 符号及已有 C ABI 测试不回归；`d5f7ae3` 的当前实现中，`builtin_tools` 缺省仍得到当前平台默认工具集。
+- 25 个 C ABI 符号及已有 C ABI 测试不回归；`d5f7ae3` 的当前实现中，`builtin_tools` 缺省仍得到当前平台默认工具集。
 - 注册 2 个 fake 工具后，模型能看到清单；重复名/坏 schema/运行后注册均原子失败。
 - `poll_host_tool -> async complete -> action_result -> 下一次模型调用` 跑通，content/summary/error 保真，BUFFER_TOO_SMALL 重试不丢请求。
 - 宿主工具等待期间 `text_delta`、普通 event poll 和 Qt 线程不被阻塞；同一任务连续 submit/continue 及图片输入不回归。
@@ -202,7 +202,7 @@ int32_t mako_complete_host_tool(
 
 ### 9.1 边界与依赖方向
 
-`mako-core` 只保留平台无关的 agent 大脑：模型循环、上下文、事件、持久化，通用 `Tool` / registry / host broker 契约，通用 timeout/cancel/result-size 限制，可注入的 allow/confirm policy，以及冻结的 23-symbol C ABI。core 不理解参数中的 path、URL、IP、credential，也不识别 CAD/CAM/IoT 领域；宿主才是实际能力和安全边界的所有者。
+`mako-core` 只保留平台无关的 agent 大脑：模型循环、上下文、事件、持久化，通用 `Tool` / registry / host broker 契约，通用 timeout/cancel/result-size 限制，可注入的 allow/confirm policy，以及追加演进后冻结的 25-symbol C ABI。core 不理解参数中的 path、URL、IP、credential，也不识别 CAD/CAM/IoT 领域；宿主才是实际能力和安全边界的所有者。
 
 以下能力整体迁出 core：`read_file`、`write_file`、`http_request`、`shell`，OS sandbox，worker 的发现/启动/协议/执行，路径/IP/credential 专用约束，以及消费这些能力的二进制。MCP 保持 core 中的 opt-in 兼容能力，本次不重写；Cavo 本地能力继续直接使用 host broker，不经 MCP stdio。
 
@@ -260,7 +260,7 @@ core 必须在持久化和注入模型上下文前，对所有 route 的 tool re
 
 ### 9.4 冻结 C ABI 与旧宿主迁移
 
-23 个符号的名称、签名、错误码以及 host register/poll/complete 语义全部保持不变，不创建第二套兼容 dylib，也不复制冻结 ABI。`allowed_tools`、`approval_mode`、`tool_timeout_ms`、`max_output_bytes`、模型/提示词/任务字段和 host manifest flow 继续由 core 支持。
+原有 23 个符号的名称、签名、错误码以及 host register/poll/complete 语义全部保持不变；第 10 节只追加两个显式凭证入口，不创建第二套兼容 dylib，也不复制冻结 ABI。`allowed_tools`、`approval_mode`、`tool_timeout_ms`、`max_output_bytes`、模型/提示词/任务字段和 host manifest flow 继续由 core 支持。
 
 纯 core 无法再兑现 `builtin_tools=true`。为避免无字段旧调用静默失去能力，JSON 缺省仍按 `true` 解码；无论显式还是缺省得到 `true`，engine create/load 都返回 `MAKO_ERR_INVALID_ARG`，错误信息明确要求调用方选择以下迁移路径之一：
 
@@ -292,8 +292,31 @@ cargo test -p mako-system-tools
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-`c_abi_consumer_smoke` 必须实际编译一个包含 `include/mako_core.h` 的最小 C consumer，链接/加载生成的 cdylib，并验证 23 个冻结符号可达，以及 `builtin_tools=false -> register fake host manifest` 可用；不得依赖真实模型、网络、截图或录屏。该 smoke 同时覆盖 `builtin_tools=true` 和旧系统字段的明确拒绝。
+`c_abi_consumer_smoke` 必须实际编译一个包含 `include/mako_core.h` 的最小 C consumer，链接/加载生成的 cdylib，并验证 25 个冻结符号可达、显式 key create 可用，以及 `builtin_tools=false -> register fake host manifest` 可用；不得依赖真实模型、外部网络、截图或录屏。该 smoke 同时覆盖 `builtin_tools=true` 和旧系统字段的明确拒绝。
 
 依赖门禁还要确认：`mako-core` 不依赖 `mako-system-tools`，不再直接依赖 `ipnet` / `libc`，adapter 到 core 只有单向边；根 workspace 的 `default-members=["."]` 保证现有 `cargo build --release` 只构建 pure core cdylib，`cargo build -p mako-system-tools --bin mako-worker` 才显式构建 worker。外部 CLI 在其仓内另行运行现有 build/test，确保只切换 adapter import 和配置。未在 iOS/Android target 上实际编译前，不宣称支持这些平台。
 
 旧 root `mako` 二进制不复制到 adapter：正式承接点是兄弟包 `mako-kit/mako-cli` 的 `cargo build` / `cargo test`。旧 `cli_crash_recovery` 用例依赖已退役 CLI 私有的 `--crash-after-event` 开关，不作为新 CLI 通过项冒充保留；其 durable journal/pending-call 机制由 core 的 `multi_turn_acceptance` 和 `engine_acceptance` 继续覆盖。原 `sandbox_acceptance` 则完整迁入 adapter，不能删除或跳过来换取绿灯。
+
+## 10. 显式 per-engine API key
+
+为让同一宿主进程中的不同 engine 使用彼此独立的模型凭证，ABI 在原 23 个符号不变的前提下只追加：
+
+```c
+int32_t mako_engine_create_with_api_key(
+    const uint8_t *config_json, size_t config_len,
+    const uint8_t *api_key, size_t api_key_len,
+    MakoEngine **out_engine);
+
+int32_t mako_load_with_api_key(
+    const uint8_t *config_json, size_t config_len,
+    const uint8_t *envelope_json, size_t envelope_len,
+    const uint8_t *api_key, size_t api_key_len,
+    MakoEngine **out_engine);
+```
+
+原 `mako_engine_create` / `mako_load` 的签名和 `MAKO_API_KEY` 环境语义不变。两个新入口只使用显式传入的 key，不读取、修改或回退到进程环境；因此这两个入口同时要求 `mcp_servers[].env` 为空，非空时明确返回 `MAKO_ERR_INVALID_ARG`，而不是为装配 MCP 子进程去查环境。key 必须是含至少一个非空白字符的 UTF-8。NULL + 非零长度、非法 UTF-8、零长度或纯空白均返回 `MAKO_ERR_INVALID_ARG`，把 `*out_engine` 写为 NULL，并给出稳定的纯文本 `mako_last_error`。输入 bytes 只借用到调用返回，成功后 engine 持有独立副本；不同 engine 可在各自所属 OS 线程并发使用不同 key，不引入全局锁或环境变量改写。
+
+key 只属于 model transport：不得写入 config、prompt、事件、日志、工具请求/结果、TaskMemo/export 或诊断。`OpenAiClient` 的 `Debug` 固定显示 `[REDACTED]`，流式与非流式路径在 provider body、协议或 transport 错误离开 client 前按当前 engine 的完整 key 做精确替换。这里不承诺内存零化。
+
+验收只使用 loopback fake model endpoint：并发 create/load 两个 engine 后核对各自 Authorization header，修改调用方原 key buffer 后仍保持正确；同时核对 request body、事件和 export 不含 key。header、manifest 与 C consumer 必须精确包含 25 个符号，C consumer 至少实际调用一次显式-key create；不调用真实或付费模型服务。

@@ -1,5 +1,6 @@
 //! Minimal non-streaming client for OpenAI-compatible chat completion APIs.
 
+use std::fmt;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -10,7 +11,7 @@ use crate::model::{
 };
 use crate::tools::ToolSpec;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAiClient {
     client: reqwest::Client,
     base_url: String,
@@ -18,6 +19,19 @@ pub struct OpenAiClient {
     model: String,
     timeout: Duration,
     image_support: bool,
+}
+
+impl fmt::Debug for OpenAiClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiClient")
+            .field("client", &self.client)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .field("image_support", &self.image_support)
+            .finish()
+    }
 }
 
 impl OpenAiClient {
@@ -134,6 +148,26 @@ impl OpenAiClient {
             request.bearer_auth(&self.api_key)
         }
     }
+
+    fn redact(&self, value: String) -> String {
+        if self.api_key.is_empty() {
+            value
+        } else {
+            value.replace(&self.api_key, "[REDACTED]")
+        }
+    }
+
+    fn sanitize_error(&self, error: ModelError) -> ModelError {
+        match error {
+            ModelError::Request(message) => ModelError::Request(self.redact(message)),
+            ModelError::Http { status, body } => ModelError::Http {
+                status,
+                body: self.redact(body),
+            },
+            ModelError::Protocol(message) => ModelError::Protocol(self.redact(message)),
+            other => other,
+        }
+    }
 }
 
 fn content_json(blocks: &[ContentBlock]) -> Result<Value, ModelError> {
@@ -215,7 +249,7 @@ impl ModelClient for OpenAiClient {
             if err.is_timeout() {
                 ModelError::Timeout
             } else {
-                ModelError::Request(err.to_string())
+                ModelError::Request(self.redact(err.to_string()))
             }
         })?;
         let status = response.status();
@@ -223,14 +257,14 @@ impl ModelClient for OpenAiClient {
             let body = response.text().await.unwrap_or_default();
             return Err(ModelError::Http {
                 status: status.as_u16(),
-                body,
+                body: self.redact(body),
             });
         }
 
         let response: ChatResponse = response
             .json()
             .await
-            .map_err(|err| ModelError::Protocol(err.to_string()))?;
+            .map_err(|err| ModelError::Protocol(self.redact(err.to_string())))?;
         let choice = response
             .choices
             .into_iter()
@@ -279,7 +313,7 @@ impl ModelClient for OpenAiClient {
             if err.is_timeout() {
                 ModelError::Timeout
             } else {
-                ModelError::Request(err.to_string())
+                ModelError::Request(self.redact(err.to_string()))
             }
         })?;
         let status = response.status();
@@ -287,7 +321,7 @@ impl ModelClient for OpenAiClient {
             let body = response.text().await.unwrap_or_default();
             return Err(ModelError::Http {
                 status: status.as_u16(),
-                body,
+                body: self.redact(body),
             });
         }
 
@@ -295,24 +329,27 @@ impl ModelClient for OpenAiClient {
         let mut buffer = String::new();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|err| ModelError::Request(err.to_string()))?;
+            let chunk = chunk.map_err(|err| ModelError::Request(self.redact(err.to_string())))?;
             buffer.push_str(&String::from_utf8_lossy(&chunk));
             // SSE frames are separated by a blank line. Process every complete
             // frame currently in the buffer, leaving any partial tail for the
             // next chunk. Both LF and CRLF framing are accepted.
             while let Some(frame) = take_sse_frame(&mut buffer) {
-                if process_sse_frame(&frame, &mut acc, sink)? {
+                if process_sse_frame(&frame, &mut acc, sink)
+                    .map_err(|err| self.sanitize_error(err))?
+                {
                     // `[DONE]` sentinel seen; no more data frames follow.
-                    return acc.into_reply();
+                    return acc.into_reply().map_err(|err| self.sanitize_error(err));
                 }
             }
         }
         // Stream ended without an explicit [DONE]; flush any trailing frame.
         if !buffer.trim().is_empty() {
             let frame = std::mem::take(&mut buffer);
-            let _ = process_sse_frame(&frame, &mut acc, sink)?;
+            let _ = process_sse_frame(&frame, &mut acc, sink)
+                .map_err(|err| self.sanitize_error(err))?;
         }
-        acc.into_reply()
+        acc.into_reply().map_err(|err| self.sanitize_error(err))
     }
 
     fn supports_streaming(&self) -> bool {
@@ -541,6 +578,9 @@ mod tests {
     use super::*;
     use crate::model::DeltaSink;
     use crate::taskmemo::detailbook::{DetailKind, DetailRef};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
 
     #[derive(Default)]
     struct CollectSink {
@@ -568,6 +608,26 @@ mod tests {
         }
     }
 
+    fn error_server(body: &str, request_count: usize) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = body.to_owned();
+        let handle = thread::spawn(move || {
+            for _ in 0..request_count {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 8192];
+                let _ = stream.read(&mut request).unwrap();
+                let response = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        (format!("http://{address}/v1"), handle)
+    }
+
     #[test]
     fn internal_tool_calls_are_wire_compatible() {
         let call = ToolCall::new("call_1", "read_file", json!({"path": "a.txt"}));
@@ -577,6 +637,69 @@ mod tests {
         assert_eq!(value["tool_calls"][0]["function"]["name"], "read_file");
         assert!(value["tool_calls"][0]["function"]["arguments"].is_string());
         assert!(value["content"].is_null());
+    }
+
+    #[test]
+    fn debug_never_exposes_the_api_key() {
+        let secret = "debug-secret-key";
+        let debug = format!(
+            "{:?}",
+            OpenAiClient::new("http://localhost", secret, "fake")
+        );
+        assert!(!debug.contains(secret));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn provider_errors_redact_the_api_key_for_streaming_and_non_streaming() {
+        let secret = "provider-echoed-secret";
+        let (base_url, server) = error_server(&format!("provider echoed {secret}"), 2);
+        let client = OpenAiClient::new(base_url, secret, "fake");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let err = runtime
+            .block_on(client.chat(&[Message::user("hello")], &[]))
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains(secret));
+        assert!(message.contains("[REDACTED]"));
+
+        let mut sink = CollectSink::default();
+        let err = runtime
+            .block_on(client.chat_stream(&[Message::user("hello")], &[], &mut sink))
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains(secret));
+        assert!(message.contains("[REDACTED]"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn transport_errors_redact_a_key_echoed_in_the_request_url() {
+        let secret = "transport-secret-key";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let client = OpenAiClient::new(format!("http://{address}/{secret}"), secret, "fake")
+            .with_timeout(Duration::from_secs(2));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let err = runtime
+            .block_on(client.chat(&[Message::user("hello")], &[]))
+            .unwrap_err();
+        assert!(!err.to_string().contains(secret));
+
+        let mut sink = CollectSink::default();
+        let err = runtime
+            .block_on(client.chat_stream(&[Message::user("hello")], &[], &mut sink))
+            .unwrap_err();
+        assert!(!err.to_string().contains(secret));
     }
 
     #[test]
