@@ -1,32 +1,32 @@
 # mako-core 宿主工具接缝
 
-> 状态：一期规格已审核，实现已落地。本文只定义 `mako-core` 与宿主 `mako-tools` 的最小接缝；不改 agent 循环，不承载 CAD/CAM、工程或设备业务。
+> 状态：宿主工具接缝已在 `d5f7ae3` 落地并冻结为 23 个 C ABI 符号；第 9 节定义下一步“纯 core + 系统适配包”拆分，尚未进入实现。本文不改 agent 循环，不承载 CAD/CAM、工程或设备业务。
 
 ## 1. 场景与范围
 
 Cavo 的 Qt 宿主在本地调用 `mako-core`：同一任务支持模型流式事件、取消、图片输入和多轮对话；模型需要读写工程、执行 `check -> refresh`、生成预览或访问设备时，只能调用宿主注册的 `mako-tools` 能力。手动操作与 AI 使用同一工程和同一组领域实现，不在 core 内复制一套业务能力。
 
-本期核心是补齐“宿主能力如何进入既有 `ToolRegistry`、异步执行结果如何回到既有循环”。以下成熟能力保持不变：
+已落地的宿主接缝补齐了“宿主能力如何进入既有 `ToolRegistry`、异步执行结果如何回到既有循环”。以下成熟能力保持不变：
 
 - C ABI opaque engine/run 句柄、同线程调用、宿主拥有缓冲区和 `mako_poll_event` 非阻塞拉取；
 - `text_delta` / `stream_reset` 流式渲染，`done` / `error` 终态，`mako_cancel` 后继续拉到终态；
 - `mako_submit_input` / `mako_continue_task_input` 图片帧，多轮、resume、steer、队列和 TaskMemo；
 - `Tool` / `ToolRegistry`、审批策略、结果入 DetailBook/TaskLine 和 `action_result`；
-- 既有内置工具、worker/平台沙箱、MCP/Skills 继续兼容旧宿主。
+- `d5f7ae3` 中既有内置工具、worker/平台沙箱、MCP/Skills 仍可用；第 9 节会把通用系统工具和 OS 执行迁出 core，MCP 暂不在本次拆分中改写。
 
 不做：改写 agent 循环；把 CAD/CAM、Qt、工程格式或 IoT 类型引入 core；为每个平台复制 Tool trait；要求桌面 shell 或 stdio 子进程才能使用宿主工具；按旧 Electron sidecar 规格开工；把 MCP 移除或作为本接缝的前置条件。
 
-## 2. 已核对现状与差距
+## 2. 已核对现状
 
-| 项目 | 真实现状 | 本期处理 |
+| 项目 | `d5f7ae3` 现状 | 后续拆分约束 |
 | --- | --- | --- |
-| 工具抽象 | `Tool` 已提供 spec/effect/execution/async execute，`ToolRegistry` 按名注册并拒绝重复 | 复用，增加 host adapter/执行路由，不造第二套循环 |
-| C ABI | v8 共 20 个冻结符号；core 不回调宿主，事件只拉取 | 原符号和语义不变，只追加宿主工具符号 |
+| 工具抽象 | `Tool` 提供 spec/effect/execution/async execute，`HostTool` 复用 registry 和循环 | 保留通用契约，不造第二套循环 |
+| C ABI | 23 个符号已冻结；core 不回调宿主，事件和宿主请求都只拉取 | 拆分不得改名、改签名或改变 register/poll/complete 语义 |
 | 模型交互 | OpenAI-compatible client 已支持流式文本和显式图片能力 | 直接复用 |
-| 多轮与取消 | submit/continue/resume/steer/queue/cancel 已闭环 | 直接复用；把取消传到待执行宿主请求 |
-| 内置执行 | read/write/http/shell 依 effect 走进程内或 `mako-worker`；平台选择集中在 tools/sandbox | 旧宿主默认行为不变；Cavo 关闭内置工具，外部能力走 `mako-tools` |
+| 多轮与取消 | submit/continue/resume/steer/queue/cancel 已闭环，取消会传到待执行宿主请求 | 直接复用 |
+| 内置执行 | `d5f7ae3` 中 read/write/http/shell 依 effect 走进程内或 `mako-worker`；平台选择集中在 tools/sandbox | 第 9 节将其整体迁到 `mako-system-tools`；Cavo 始终关闭内置工具，外部能力走 `mako-tools` |
 | MCP | tool adapter 已能注册和回传结果，但生产传输只有 core 启动的 stdio child | 保留兼容；Cavo 本地调用不依赖它 |
-| 宿主能力 | 没有注册函数、待执行请求队列或异步结果提交函数；`action_request` 只是执行前观察事件 | 补 3 个追加式 C ABI 和一个 broker |
+| 宿主能力 | 3 个追加式 C ABI 和 bounded broker 已落地；`action_request` 仍只是执行前观察事件 | 原样保留，系统能力也不得绕过 broker 的审批时点 |
 
 `ActionRequest` 不能直接当宿主执行协议：它在权限/确认完成前发出，而且内置/MCP 工具也会发出；监听它执行会绕过确认并可能重复副作用。
 
@@ -54,7 +54,7 @@ Qt core bridge thread
 
 ### 4.1 追加符号
 
-名称供实现阶段以 `tests/abi_manifest.rs` 锁定；已有 20 个符号不得改签名、改返回值或改语义。
+名称已由 `tests/abi_manifest.rs` 锁定；全部 23 个符号不得改签名、改返回值或改语义。
 
 ```c
 int32_t mako_register_host_tools(
@@ -75,7 +75,7 @@ int32_t mako_complete_host_tool(
 - `mako_load` 后也先注册再 resume/continue，使 journal 中已知的工具名能重新绑定当前平台实现。
 - `mako_poll_host_tool` 非阻塞，复用 `MAKO_POLL_OK / EMPTY / BUFFER_TOO_SMALL`；缓冲不足时保留消息，扩容重试不得丢。engine 尚活时没有可用的 `CLOSED` 状态。
 - `mako_complete_host_tool` 接受一次结果。未知、已完成、已取消、已超时的 request id 返回 `MAKO_ERR_STATE_MISUSE`；绝不恢复已终止 run。
-- 新增 config 字段 `builtin_tools`，缺省 `true`，保证旧宿主逐字面兼容；Cavo 设为 `false`。MCP 字段仍可用，但不是 Cavo 本地宿主工具的必需链路。
+- `d5f7ae3` 中 config 字段 `builtin_tools` 缺省为 `true`，Cavo 设为 `false`。纯 core 拆分后的兼容处理见 9.4：不会静默忽略或悄悄移除旧能力。MCP 字段仍可用，但不是 Cavo 本地宿主工具的必需链路。
 
 ### 4.2 能力清单
 
@@ -169,19 +169,19 @@ int32_t mako_complete_host_tool(
 - 所有使用同一 engine/run 的 ABI 调用和对应 `mako_last_error` 保持在创建它们的 core bridge OS 线程。`mako-tools` 可在 UI、线程池或平台服务异步执行，但完成结果必须 marshal 回该线程再调 C ABI。
 - 输入字节只借用到函数返回；core 在注册/complete 时复制所需 JSON。输出缓冲由宿主分配；core 不持有 Qt 指针，不保存 userdata，也不从 Tokio 线程调用宿主代码。
 
-## 6. 主要实现
+## 6. 已落地的宿主接缝
 
 1. 在 `tools` 领域增加 `HostTool` 和共享 `HostToolBroker`。adapter 实现现有 `Tool`，执行时排队并等待 one-shot 结果；future drop guard 负责精确取消该 request。
 2. 工具的“执行位置”和“副作用分类”继续分开：增加 host execution 路由；host side effect 走 allowed-tools/approval，但不走内置 worker，也不套文件路径规则。
 3. 注册阶段把整份 manifest 校验后一次性合并到 registry；Engine 在首次运行后冻结 registry。为此只给 registry 增加受控的 pre-run 装配入口，不支持运行中热插拔。
-4. C ABI 只做 JSON/缓冲/错误码薄转发；broker 和状态机留在 Rust 领域层。内置 worker 的协议、平台沙箱和 MCP stdio transport 不改。
+4. C ABI 只做 JSON/缓冲/错误码薄转发；broker 和状态机留在 Rust 领域层。此提交没有改内置 worker、平台沙箱或 MCP stdio transport；后续系统能力拆分由第 9 节单独约束。
 5. Cavo 配置关闭默认内置工具并注册 `mako-tools`；模型能力清单来自实际宿主 registry。外部文件、工程、CAD/CAM、相机、云和设备操作不得绕开该宿主门面。
 
-## 7. 验收与最小升级任务
+## 7. 宿主接缝验收基线
 
 验收以 fake host executor 完成，不依赖 Qt、真实模型、shell 或 stdio 子进程：
 
-- 旧 C ABI manifest、旧 config 缺省值和已有 C ABI 测试不回归；`builtin_tools` 缺省仍得到当前平台默认工具集。
+- 23 个 C ABI 符号及已有 C ABI 测试不回归；`d5f7ae3` 的当前实现中，`builtin_tools` 缺省仍得到当前平台默认工具集。
 - 注册 2 个 fake 工具后，模型能看到清单；重复名/坏 schema/运行后注册均原子失败。
 - `poll_host_tool -> async complete -> action_result -> 下一次模型调用` 跑通，content/summary/error 保真，BUFFER_TOO_SMALL 重试不丢请求。
 - 宿主工具等待期间 `text_delta`、普通 event poll 和 Qt 线程不被阻塞；同一任务连续 submit/continue 及图片输入不回归。
@@ -189,11 +189,7 @@ int32_t mako_complete_host_tool(
 - `builtin_tools=false` 时没有 read/write/http/shell；无 MCP 配置、无 worker、无桌面 shell仍能跑通 fake 宿主工具闭环。
 - 静态检查确认 engine/taskmemo 不引用 Cavo/CAD/CAM/Qt 类型，平台 cfg 没有散入 host adapter。
 
-实现任务保持一个事务，不拆小版本门禁：
-
-1. broker + HostTool + pre-run registry freeze；
-2. 3 个追加 C ABI、manifest/result 校验、`builtin_tools` 兼容开关和头文件/ABI manifest；
-3. Rust/C ABI 竞态与兼容测试，更新冻结清单。
+上述 broker、3 个追加 C ABI、manifest/result 校验、registry freeze 和竞态测试已随 `d5f7ae3` 一并落地。第 9 节的系统适配包拆分必须保留这条验收基线。
 
 ## 8. 待总架构统一的跨域项
 
@@ -201,3 +197,101 @@ int32_t mako_complete_host_tool(
 - 工程并发字段的最终命名（本文建议 `project_id / expected_revision / revision / invalidated`）以及 `check -> refresh` 后 CAM 失效的领域语义。
 - Cavo 的 approval mode 与设备启动安全策略；core 不新增加工专用确认，也不替宿主绕过确认。
 - Flutter 后续宿主可复用同一 C ABI/manifest/result 契约，但不要求与 Qt 共用具体实现，也不纳入一期同步交付。
+
+## 9. 纯 core 与系统适配包拆分设计
+
+### 9.1 边界与依赖方向
+
+`mako-core` 只保留平台无关的 agent 大脑：模型循环、上下文、事件、持久化，通用 `Tool` / registry / host broker 契约，通用 timeout/cancel/result-size 限制，可注入的 allow/confirm policy，以及冻结的 23-symbol C ABI。core 不理解参数中的 path、URL、IP、credential，也不识别 CAD/CAM/IoT 领域；宿主才是实际能力和安全边界的所有者。
+
+以下能力整体迁出 core：`read_file`、`write_file`、`http_request`、`shell`，OS sandbox，worker 的发现/启动/协议/执行，路径/IP/credential 专用约束，以及消费这些能力的二进制。MCP 保持 core 中的 opt-in 兼容能力，本次不重写；Cavo 本地能力继续直接使用 host broker，不经 MCP stdio。
+
+仓库改为保留根包的最小 Cargo workspace：
+
+```text
+mako-core/                              # package mako-core: pure brain + cdylib
+  Cargo.toml                            # [package] + [workspace]
+  src/tools/                            # generic contracts/broker/policy only
+  adapters/system-tools/                # package mako-system-tools
+    src/lib.rs                          # SystemToolsConfig + default_registry
+    src/tools/                          # read/write/http/shell
+    src/sandbox/                        # OS sandbox + worker protocol
+    src/platform/                       # centralized macOS/Linux/unsupported cfg
+    src/bin/mako-worker.rs              # preserves the mako-worker binary name
+```
+
+依赖只允许单向：
+
+```text
+Qt / Flutter hosts ── frozen C ABI + host broker ──> mako-core
+                                                    ▲
+external mako-cli ──> mako-system-tools ────────────┘
+```
+
+`mako-system-tools` 只依赖 core 的公开 Tool 契约；core 永远不得依赖或 feature-enable adapter，不得形成 adapter -> core -> adapter 环。现有兄弟仓包 `mako-kit/mako-cli` 继续是 CLI 应用，只把 `default_registry`、配置和 worker 定位迁到 adapter API；不得把 CLI 复制进 core workspace。core 中遗留的 `src/bin/mako.rs` 在迁移完成后移除，`mako-worker` 则随 adapter 迁移并保留名称。
+
+### 9.2 通用策略与执行契约
+
+core 用可注入、只处理通用事实的策略替换 path/IP 专用 `Profile` 逻辑：
+
+```rust
+trait ToolPolicy: Send + Sync {
+    fn evaluate(&self, request: ToolPolicyRequest<'_>) -> PolicyDecision;
+}
+
+enum PolicyDecision {
+    Allow,
+    Confirm { remember: bool },
+    Deny { reason: String },
+}
+```
+
+`ToolPolicyRequest` 只包含 tool name、通用 effect/risk、execution route 和可选的不透明 arguments；core 不从 arguments 推断 path 或 URL。Rust 宿主通过 `Engine::new_with_policy` / `load_with_policy` 注入实现，现有构造器使用诚实的简单默认：read-only 允许，side-effect 默认确认，不提供静默 full access。显式 `FullAccess` 即使保留，也只能改变 core 的确认决策，绝不能绕过 adapter sandbox。
+
+通用 taxonomy 收敛为 `ToolEffect::{ReadOnly, SideEffect}` 与 `ToolExecution::{InProcess, Host}`。删除 core 的 `Worker` execution route；系统 adapter 的 Tool 在自身 future 内调用 adapter-owned worker/sandbox，并对 core 统一声明 `SideEffect`。`HostSandbox`、路径/IP policy、escape hatch、worker config 及相关错误移入 adapter。冻结的 wire error/event（包括 `worker_missing`）为兼容可继续由 adapter 产生。
+
+core 必须在持久化和注入模型上下文前，对所有 route 的 tool result 统一执行 `max_output_bytes` 限制。
+
+### 9.3 系统适配包职责
+
+`mako-system-tools` 提供 `SystemToolsConfig` 和 `default_registry(&SystemToolsConfig)`，并拥有 workspace root、读写/credential 路径、shell network、HTTP allowlist、worker path、sandbox、adapter timeout/output limit 及保留的 escape-hatch policy。所有平台 `cfg` 集中在一个 adapter platform module；adapter 在执行系统工具前完成 path/IP enforcement，在不支持的平台 fail closed。
+
+根包不再直接依赖仅为系统执行使用的 `ipnet`、`libc` 或 Tokio `process`；`reqwest` 因 OpenAI model client 仍留在 core。系统/sandbox/worker 测试移入 adapter；root acceptance 只保留纯 core 行为，并以 fake in-process/host tools 覆盖审批、取消和结果限制。
+
+### 9.4 冻结 C ABI 与旧宿主迁移
+
+23 个符号的名称、签名、错误码以及 host register/poll/complete 语义全部保持不变，不创建第二套兼容 dylib，也不复制冻结 ABI。`allowed_tools`、`approval_mode`、`tool_timeout_ms`、`max_output_bytes`、模型/提示词/任务字段和 host manifest flow 继续由 core 支持。
+
+纯 core 无法再兑现 `builtin_tools=true`。为避免无字段旧调用静默失去能力，JSON 缺省仍按 `true` 解码；无论显式还是缺省得到 `true`，engine create/load 都返回 `MAKO_ERR_INVALID_ARG`，错误信息明确要求调用方选择以下迁移路径之一：
+
+1. 显式设置 `builtin_tools=false` 并通过 host broker 注册能力；
+2. Rust/CLI 调用方使用 `mako-system-tools` 组装 registry。
+
+Maker Qt 与当前 Mako 两端继续显式设置 `builtin_tools=false`。以下旧系统专用 C config 字段只要出现就返回 `MAKO_ERR_INVALID_ARG`，不得忽略：`workspace_root`、`read_paths`、`write_paths`、`cred_denylist`、`shell_allow_network`、`http_allow_ips`、`escape_hatch_tools`、`worker_path`、`host_sandbox`。Maker 当前还传入 `host_sandbox=full_responsibility`，其应用负责人必须在升级 core 的同一迁移中删除该字段；Mako 应用负责人按同一清单核对并更新自身调用点，core 不为这些旧字段保留平台执法实现。
+
+Rust 调用方把 `mako_core::default_registry` / `ToolConfig` 迁到 `mako_system_tools::default_registry` / `SystemToolsConfig`。外部 `mako-cli` 保留 workspace/sandbox/worker 用户界面，但这些选项只配置 adapter，不再进入 `EngineConfig`。per-engine API key 注入是后续独立接口，不混入本次工具/sandbox 拆分。
+
+### 9.5 实现门禁与检查命令
+
+实现阶段必须通过：
+
+```sh
+cargo fmt --all --check
+
+cargo check -p mako-core --lib
+cargo tree -p mako-core --depth 1
+cargo check -p mako-system-tools --all-targets
+
+cargo test -p mako-core --lib
+cargo test -p mako-core --test abi_manifest
+cargo test -p mako-core --test engine_acceptance
+cargo test -p mako-core --test interactive_acceptance
+cargo test -p mako-core --test c_abi_consumer_smoke
+
+cargo test -p mako-system-tools
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+`c_abi_consumer_smoke` 必须实际编译一个包含 `include/mako_core.h` 的最小 C consumer，链接/加载生成的 cdylib，并验证 23 个冻结符号可达，以及 `builtin_tools=false -> register fake host manifest` 可用；不得依赖真实模型、网络、截图或录屏。该 smoke 同时覆盖 `builtin_tools=true` 和旧系统字段的明确拒绝。
+
+依赖门禁还要确认：`mako-core` 不依赖 `mako-system-tools`，不再直接依赖 `ipnet` / `libc`，adapter 到 core 只有单向边；`cargo build -p mako-system-tools --bin mako-worker` 可构建 worker。外部 CLI 在其仓内另行运行现有 build/test，确保只切换 adapter import 和配置。未在 iOS/Android target 上实际编译前，不宣称支持这些平台。
