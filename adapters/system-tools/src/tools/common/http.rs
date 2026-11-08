@@ -10,8 +10,8 @@ use reqwest::{Method, Url};
 use serde_json::{json, Map, Value};
 use tokio::net::lookup_host;
 
-use crate::taskmemo::detailbook::DetailKind;
-use crate::tools::{Tool, ToolConfig, ToolEffect, ToolError, ToolOutput, ToolSpec};
+use crate::config::ToolConfig;
+use mako_core::{DetailKind, ErrorReason, Tool, ToolEffect, ToolError, ToolOutput, ToolSpec};
 
 pub struct HttpRequestTool {
     spec: ToolSpec,
@@ -114,7 +114,7 @@ impl Tool for HttpRequestTool {
     }
 
     fn effect(&self) -> ToolEffect {
-        ToolEffect::Network
+        ToolEffect::SideEffect
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError> {
@@ -176,7 +176,7 @@ impl Tool for HttpRequestTool {
             content,
             kind: DetailKind::HttpBody,
             is_error: !status.is_success(),
-            error_reason: (!status.is_success()).then_some(crate::event::ErrorReason::ToolFailed),
+            error_reason: (!status.is_success()).then_some(ErrorReason::ToolFailed),
             summary,
             metadata: json!({
                 "url": url,
@@ -232,7 +232,7 @@ fn headers_json(headers: &HeaderMap) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::Tool;
+    use mako_core::Tool;
     use std::path::Path;
     use std::str::FromStr;
     use tempfile::tempdir;

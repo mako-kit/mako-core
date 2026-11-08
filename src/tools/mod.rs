@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -16,30 +15,22 @@ use thiserror::Error;
 
 use crate::taskmemo::detailbook::DetailKind;
 
-pub mod common;
 pub mod host;
 pub mod permission;
-pub mod sandbox;
-
-#[cfg(target_os = "macos")]
-pub mod macos;
 
 pub use permission::{
-    check as check_permission, check_with_execution as check_permission_with_execution,
-    default_profile, validate_profile, ApprovalMode, HostSandbox, Profile, ToolEffect,
+    ApprovalMode, PolicyDecision, SimpleToolPolicy, ToolEffect, ToolPolicy, ToolPolicyRequest,
 };
 
 /// Where a tool executes.
 ///
 /// This is deliberately independent of [`ToolEffect`]: the effect says whether
 /// a call needs approval and which sandbox policy applies, while the execution
-/// location says whether the engine runs the tool in its own process or sends
-/// it to a confined worker. Adapters that own their own transport (MCP) execute
-/// in-process; built-in side-effecting tools execute in a worker.
+/// location says whether the engine runs the tool future or waits for the
+/// direct host broker. An in-process adapter may still own a worker transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolExecution {
     InProcess,
-    Worker,
     Host,
 }
 
@@ -121,11 +112,8 @@ pub enum ToolError {
     #[error("tool `{tool}` timed out")]
     Timeout { tool: String },
 
-    #[error("worker unavailable for `{tool}`: {message}")]
-    WorkerUnavailable { tool: String, message: String },
-
-    #[error("path is outside the workspace: {0:?}")]
-    PathOutsideWorkspace(PathBuf),
+    #[error("tool `{tool}` is unavailable: {message}")]
+    Unavailable { tool: String, message: String },
 
     #[error("permission denied for `{tool}`: {message}")]
     PermissionDenied { tool: String, message: String },
@@ -153,8 +141,8 @@ impl ToolError {
         }
     }
 
-    pub fn worker_unavailable(tool: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::WorkerUnavailable {
+    pub fn unavailable(tool: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Unavailable {
             tool: tool.into(),
             message: message.into(),
         }
@@ -168,10 +156,10 @@ pub trait Tool: Send + Sync {
     /// Stable effect class used by permission and approval policy.
     fn effect(&self) -> ToolEffect;
 
-    /// Execution location. The default is fail-closed: an unknown tool is
-    /// treated as side-effecting work that must go through a confined worker.
+    /// Execution route. Adapter-owned workers still use `InProcess` here
+    /// because core awaits the adapter future rather than spawning the worker.
     fn execution(&self) -> ToolExecution {
-        ToolExecution::Worker
+        ToolExecution::InProcess
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError>;
@@ -187,24 +175,6 @@ pub trait Tool: Send + Sync {
     /// Reserved cancellation hook. MVP tools are short-lived commands/requests;
     /// the default is deliberately a no-op.
     fn cancel(&self) {}
-}
-
-/// Runtime limits shared by the built-in tools.
-#[derive(Debug, Clone)]
-pub struct ToolConfig {
-    pub workspace_root: PathBuf,
-    pub timeout: Duration,
-    pub max_output_bytes: usize,
-}
-
-impl ToolConfig {
-    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
-        Self {
-            workspace_root: workspace_root.into(),
-            timeout: Duration::from_secs(30),
-            max_output_bytes: 8 * 1024 * 1024,
-        }
-    }
 }
 
 /// Name-indexed tool registry. A `BTreeMap` keeps the exported specs stable,
@@ -281,45 +251,5 @@ impl ToolRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.tools.is_empty()
-    }
-}
-
-/// Build the default tool set for the current host: common tools plus the
-/// tools that only exist on this platform.
-pub fn default_registry(config: &ToolConfig) -> Result<ToolRegistry, ToolError> {
-    let mut registry = ToolRegistry::new();
-    registry.register(common::read_file::ReadFileTool::new(config.clone()))?;
-    registry.register(common::write_file::WriteFileTool::new(config.clone()))?;
-    registry.register(common::http::HttpRequestTool::new(config.clone())?)?;
-
-    #[cfg(target_os = "macos")]
-    registry.register(macos::shell::ShellTool::new(config.clone()))?;
-
-    Ok(registry)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeSet;
-
-    #[test]
-    fn default_registry_contains_exactly_the_platform_tools() {
-        let dir = tempfile::tempdir().unwrap();
-        let registry = default_registry(&ToolConfig::new(dir.path())).unwrap();
-        let names: BTreeSet<_> = registry.specs().into_iter().map(|spec| spec.name).collect();
-
-        #[cfg(target_os = "macos")]
-        let expected: BTreeSet<_> = ["http_request", "read_file", "shell", "write_file"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        #[cfg(not(target_os = "macos"))]
-        let expected: BTreeSet<_> = ["http_request", "read_file", "write_file"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-
-        assert_eq!(names, expected);
     }
 }

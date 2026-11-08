@@ -32,7 +32,7 @@ pub struct McpServerSpec {
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
-    /// Defaults to [`ToolEffect::Network`]; an assembler may explicitly
+    /// Defaults to [`ToolEffect::SideEffect`]; an assembler may explicitly
     /// declare a different class, including `ReadOnly` when it guarantees the
     /// remote tool has no side effects.
     pub effect: Option<ToolEffect>,
@@ -187,7 +187,7 @@ pub async fn assemble_with(
                 server,
                 decl,
                 connection.clone(),
-                server_spec.effect.unwrap_or(ToolEffect::Network),
+                server_spec.effect.unwrap_or(ToolEffect::SideEffect),
                 server_spec.timeout.unwrap_or(DEFAULT_MCP_TIMEOUT),
             )?;
             registry.register_arc(Arc::new(tool))?;

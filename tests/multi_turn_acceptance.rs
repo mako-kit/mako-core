@@ -94,6 +94,42 @@ impl Tool for EchoTool {
     }
 }
 
+struct SideEffectTool {
+    spec: ToolSpec,
+}
+
+impl SideEffectTool {
+    fn new(name: &str) -> Self {
+        Self {
+            spec: ToolSpec {
+                name: name.into(),
+                description: "side effect used by control-plane tests".into(),
+                parameters: json!({"type": "object"}),
+                idempotent: false,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for SideEffectTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::SideEffect
+    }
+
+    async fn execute(&self, _args: serde_json::Value) -> Result<ToolOutput, mako_core::ToolError> {
+        Ok(ToolOutput::success(
+            DetailKind::Generic,
+            Vec::new(),
+            "completed",
+        ))
+    }
+}
+
 fn engine_with_echo(model: Arc<RecordingModel>, taskdir: &std::path::Path) -> Engine {
     engine_with_echo_and_turns(model, taskdir, 20)
 }
@@ -794,7 +830,8 @@ async fn finalize_closes_pending_calls_before_writing_a_cancelled_run_finished()
         )],
     }]));
     let config = EngineConfig::new(dir.path());
-    let tools = mako_core::default_registry(&config.tool_config()).unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(SideEffectTool::new("write_file")).unwrap();
     let engine = Engine::new(config, model.clone(), tools).unwrap();
     let (handle, mut events) = engine.submit("write".into()).await.unwrap();
 

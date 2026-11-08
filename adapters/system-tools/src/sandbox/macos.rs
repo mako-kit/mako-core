@@ -5,10 +5,13 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
-use crate::tools::{HostSandbox, ToolError, ToolOutput};
+use crate::HostSandbox;
+use mako_core::{ToolError, ToolOutput};
 
-use super::process::{self, LaunchSpec};
-use super::{build_request, ConfinedAction, Sandbox, SandboxPolicy, WorkerKind, WorkerRequest};
+use crate::sandbox::process::{self, LaunchSpec};
+use crate::sandbox::{
+    build_request, ConfinedAction, Sandbox, SandboxPolicy, WorkerKind, WorkerRequest,
+};
 
 unsafe extern "C" {
     fn sandbox_init_with_parameters(
@@ -32,7 +35,7 @@ impl Sandbox for SeatbeltSandbox {
     ) -> Result<ToolOutput, ToolError> {
         let worker = process::resolve_worker_path(action.worker_path.as_deref())?;
         let mut request = build_request(kind, policy, &action);
-        if policy.host_sandbox != HostSandbox::Delegated && !action.skip_os_sandbox {
+        if policy.host_sandbox != HostSandbox::Delegated {
             let network = match kind {
                 WorkerKind::File => false,
                 WorkerKind::Http => true,

@@ -1,13 +1,15 @@
 //! Confined side-effect executor.
 //!
-//! The process is launched by mako-core under the platform sandbox. It keeps
+//! The process is launched by mako-system-tools under the platform sandbox. It keeps
 //! only stdin/stdout/stderr, reads one policy-bearing request, applies any
 //! in-process file restriction, executes one built-in tool, and exits.
 
 use std::io::{self, Read, Write};
 
-use mako_core::tools::sandbox::execute_worker_request;
-use mako_core::tools::sandbox::protocol::{WorkerRequest, WorkerResponse, WORKER_PROTOCOL_VERSION};
+use mako_system_tools::sandbox::execute_worker_request;
+use mako_system_tools::sandbox::protocol::{
+    WorkerRequest, WorkerResponse, WORKER_PROTOCOL_VERSION,
+};
 
 const MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
 

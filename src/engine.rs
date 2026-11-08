@@ -28,10 +28,9 @@ use crate::taskmemo::taskline::{
 };
 use crate::taskmemo::{ImageError, LoadError, TaskInput};
 use crate::tools::{
-    check_permission_with_execution, default_profile,
     host::{parse_manifest, HostToolBroker, HostToolError, HostToolPoll},
-    sandbox, validate_profile, ApprovalMode, Profile, ToolCallContext, ToolConfig, ToolEffect,
-    ToolError, ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
+    PolicyDecision, SimpleToolPolicy, ToolCallContext, ToolExecution, ToolOutput, ToolPolicy,
+    ToolPolicyRequest, ToolRegistry, ToolSpec,
 };
 
 /// Maximum amount of a tool result placed in the model view. The full result
@@ -42,9 +41,6 @@ pub const MAX_INLINE_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub taskdir: PathBuf,
-    pub workspace_root: PathBuf,
-    pub profile: Profile,
-    pub worker_path: Option<PathBuf>,
     pub max_turns: u32,
     pub system_prompt: String,
     /// Sections appended after the (default or host-overridden) prompt. Used by
@@ -62,13 +58,8 @@ pub struct EngineConfig {
 
 impl EngineConfig {
     pub fn new(taskdir: impl Into<PathBuf>) -> Self {
-        let taskdir = taskdir.into();
-        let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
-            profile: default_profile(&workspace_root),
-            workspace_root,
-            taskdir,
-            worker_path: None,
+            taskdir: taskdir.into(),
             max_turns: 20,
             system_prompt: String::new(),
             system_prompt_append: Vec::new(),
@@ -77,28 +68,6 @@ impl EngineConfig {
             tool_timeout: Duration::from_secs(30),
             max_output_bytes: 8 * 1024 * 1024,
             decision_timeout: Duration::from_secs(300),
-        }
-    }
-
-    pub fn with_workspace_root(mut self, workspace_root: impl Into<PathBuf>) -> Self {
-        self.workspace_root = workspace_root.into();
-        self.profile = default_profile(&self.workspace_root);
-        self
-    }
-
-    /// Replace the default profile after the workspace has been selected.
-    /// Call this after `with_workspace_root`, because that method rebuilds the
-    /// default profile for the new workspace.
-    pub fn with_profile(mut self, profile: Profile) -> Self {
-        self.profile = profile;
-        self
-    }
-
-    pub fn tool_config(&self) -> ToolConfig {
-        ToolConfig {
-            workspace_root: self.workspace_root.clone(),
-            timeout: self.tool_timeout,
-            max_output_bytes: self.max_output_bytes,
         }
     }
 }
@@ -225,6 +194,7 @@ impl InputQueue {
 struct EngineInner {
     config: EngineConfig,
     model: Arc<dyn ModelClient>,
+    policy: Arc<dyn ToolPolicy>,
     tools: Mutex<ToolState>,
     host_tools: Arc<HostToolBroker>,
     taskline: Arc<Mutex<FsTaskLine>>,
@@ -381,16 +351,24 @@ impl Engine {
         model: Arc<dyn ModelClient>,
         tools: ToolRegistry,
     ) -> Result<Self, EngineError> {
-        validate_profile(&config.profile, &config.taskdir, &config.workspace_root)
-            .map_err(EngineError::Config)?;
-        prepare_workspace(&config.workspace_root)?;
+        Self::new_with_policy(config, model, tools, Arc::new(SimpleToolPolicy::default()))
+    }
+
+    pub fn new_with_policy(
+        config: EngineConfig,
+        model: Arc<dyn ModelClient>,
+        tools: ToolRegistry,
+        policy: Arc<dyn ToolPolicy>,
+    ) -> Result<Self, EngineError> {
         std::fs::create_dir_all(&config.taskdir).map_err(|source| EngineError::Io {
             path: config.taskdir.clone(),
             source,
         })?;
         let taskline = FsTaskLine::new(&config.taskdir)?;
         let detailbook = FsDetailBook::new(&config.taskdir)?;
-        Ok(Self::from_parts(config, model, tools, taskline, detailbook))
+        Ok(Self::from_parts(
+            config, model, tools, policy, taskline, detailbook,
+        ))
     }
 
     /// Load a TaskMemo envelope into an empty task directory and construct an
@@ -401,17 +379,28 @@ impl Engine {
         tools: ToolRegistry,
         envelope: &Envelope,
     ) -> Result<Self, EngineError> {
-        validate_profile(&config.profile, &config.taskdir, &config.workspace_root)
-            .map_err(EngineError::Config)?;
+        Self::load_with_policy(
+            config,
+            model,
+            tools,
+            envelope,
+            Arc::new(SimpleToolPolicy::default()),
+        )
+    }
+
+    pub fn load_with_policy(
+        config: EngineConfig,
+        model: Arc<dyn ModelClient>,
+        tools: ToolRegistry,
+        envelope: &Envelope,
+        policy: Arc<dyn ToolPolicy>,
+    ) -> Result<Self, EngineError> {
         let loaded = load_taskmemo(config.taskdir.clone(), envelope)?;
-        // Keep the target empty until the envelope has been loaded. A valid
-        // workspace is outside taskdir, but this ordering keeps the invariant
-        // local and cheap.
-        prepare_workspace(&config.workspace_root)?;
         Ok(Self::from_parts(
             config,
             model,
             tools,
+            policy,
             loaded.taskline,
             loaded.detailbook,
         ))
@@ -427,10 +416,22 @@ impl Engine {
         Self::load(config, model, tools, &envelope)
     }
 
+    pub fn load_json_with_policy(
+        config: EngineConfig,
+        model: Arc<dyn ModelClient>,
+        tools: ToolRegistry,
+        raw: &str,
+        policy: Arc<dyn ToolPolicy>,
+    ) -> Result<Self, EngineError> {
+        let envelope = Envelope::from_json(raw)?;
+        Self::load_with_policy(config, model, tools, &envelope, policy)
+    }
+
     fn from_parts(
         config: EngineConfig,
         model: Arc<dyn ModelClient>,
         tools: ToolRegistry,
+        policy: Arc<dyn ToolPolicy>,
         taskline: FsTaskLine,
         detailbook: FsDetailBook,
     ) -> Self {
@@ -440,6 +441,7 @@ impl Engine {
             inner: Arc::new(EngineInner {
                 config,
                 model,
+                policy,
                 tools: Mutex::new(ToolState {
                     registry: tools,
                     frozen: false,
@@ -1473,45 +1475,23 @@ async fn execute_batch(
         let effect = tool_ref.effect();
         let execution = tool_ref.execution();
 
-        if let Err(err) = check_permission_with_execution(
-            &inner.config.profile,
-            call,
-            effect,
-            &inner.config.workspace_root,
-            execution,
-        ) {
-            record_tool_output(
-                inner,
-                batch,
-                call,
-                ToolOutput::error(DetailKind::ToolError, err.to_string()),
-                messages,
-                emitter,
-            )?;
-            continue;
-        }
-
-        let escape_hatch = inner
-            .config
-            .profile
-            .escape_hatch_tools
-            .iter()
-            .any(|name| name == &call.name);
         let plan = approval_plan(
-            effect,
-            inner.config.profile.approval_mode,
-            escape_hatch,
+            inner.policy.evaluate(ToolPolicyRequest {
+                tool: &call.name,
+                effect,
+                execution,
+                arguments: &call.args,
+            }),
             &call.name,
             approved_tools,
         );
 
-        let mut escape_hatch_recorded = false;
         match plan {
-            ApprovalPlan::Reject => {
-                record_rejection(inner, batch, call, messages, emitter)?;
+            ApprovalPlan::Reject(reason) => {
+                record_rejection(inner, batch, call, reason, messages, emitter)?;
                 continue;
             }
-            ApprovalPlan::Ask => {
+            ApprovalPlan::Ask { remember } => {
                 emitter.emit(Event::NeedConfirm {
                     call_id: call.call_id.clone(),
                     tool: call.name.clone(),
@@ -1536,57 +1516,27 @@ async fn execute_batch(
                     call_id: call.call_id.clone(),
                     decision,
                 })?;
-                if escape_hatch {
-                    inner.append(TaskEvent::EscapeHatchUsed {
-                        turn_id: batch.turn_id,
-                        call_id: call.call_id.clone(),
-                        tool: call.name.clone(),
-                        reason: "tool explicitly configured as a sandbox escape hatch".into(),
-                        decision,
-                    })?;
-                    escape_hatch_recorded = true;
-                }
                 if decision == Decision::Reject {
-                    record_rejection(inner, batch, call, messages, emitter)?;
+                    record_rejection(
+                        inner,
+                        batch,
+                        call,
+                        "user rejected".into(),
+                        messages,
+                        emitter,
+                    )?;
                     continue;
                 }
-                if !escape_hatch && call.name != "shell" {
+                if remember {
                     approved_tools.insert(call.name.clone());
                 }
             }
             ApprovalPlan::Run => {}
         }
 
-        let unsupported_full_responsibility = inner.config.profile.host_sandbox
-            == crate::tools::HostSandbox::FullResponsibility
-            && execution != ToolExecution::Host
-            && !sandbox::platform_supported();
-        if unsupported_full_responsibility && !escape_hatch_recorded {
-            inner.append(TaskEvent::EscapeHatchUsed {
-                turn_id: batch.turn_id,
-                call_id: call.call_id.clone(),
-                tool: call.name.clone(),
-                reason: "host_sandbox=full_responsibility on a platform without an OS sandbox"
-                    .into(),
-                decision: Decision::Approve,
-            })?;
-        }
-
-        let skip_os_sandbox = escape_hatch || unsupported_full_responsibility;
-
         let output = match execution {
             ToolExecution::InProcess => tokio::select! {
                 output = execute_in_process_tool(inner, &call.name, call.args.clone()) => output,
-                _ = inbox.wait_cancelled() => return Ok(BatchOutcome::Cancelled),
-            },
-            ToolExecution::Worker => tokio::select! {
-                output = execute_confined_tool(
-                    inner,
-                    &call.name,
-                    call.args.clone(),
-                    effect,
-                    skip_os_sandbox,
-                ) => output,
                 _ = inbox.wait_cancelled() => return Ok(BatchOutcome::Cancelled),
             },
             ToolExecution::Host => tokio::select! {
@@ -1617,33 +1567,22 @@ async fn execute_batch(
 
 enum ApprovalPlan {
     Run,
-    Ask,
-    Reject,
+    Ask { remember: bool },
+    Reject(String),
 }
 
 fn approval_plan(
-    effect: ToolEffect,
-    mode: ApprovalMode,
-    escape_hatch: bool,
+    decision: PolicyDecision,
     tool_name: &str,
     approved_tools: &HashSet<String>,
 ) -> ApprovalPlan {
-    if effect == ToolEffect::ReadOnly {
-        return ApprovalPlan::Run;
-    }
-    match mode {
-        ApprovalMode::ReadOnly => ApprovalPlan::Reject,
-        ApprovalMode::OnRequest => {
-            if escape_hatch {
-                ApprovalPlan::Ask
-            } else if tool_name != "shell" && approved_tools.contains(tool_name) {
-                ApprovalPlan::Run
-            } else {
-                ApprovalPlan::Ask
-            }
+    match decision {
+        PolicyDecision::Allow => ApprovalPlan::Run,
+        PolicyDecision::Deny { reason } => ApprovalPlan::Reject(reason),
+        PolicyDecision::Confirm { remember } if remember && approved_tools.contains(tool_name) => {
+            ApprovalPlan::Run
         }
-        ApprovalMode::FullAccess if escape_hatch => ApprovalPlan::Ask,
-        ApprovalMode::FullAccess => ApprovalPlan::Run,
+        PolicyDecision::Confirm { remember } => ApprovalPlan::Ask { remember },
     }
 }
 
@@ -1651,10 +1590,11 @@ fn record_rejection(
     inner: &EngineInner,
     batch: &Batch,
     call: &crate::model::ToolCall,
+    reason: String,
     messages: &mut Vec<Message>,
     emitter: &mut EventEmitter,
 ) -> Result<(), EngineError> {
-    let mut output = ToolOutput::error(DetailKind::Rejected, "user rejected");
+    let mut output = ToolOutput::error(DetailKind::Rejected, reason);
     // A rejection is a user decision, not a tool failure: no ErrorReason applies.
     output.error_reason = None;
     record_tool_output(inner, batch, call, output, messages, emitter)
@@ -1664,10 +1604,26 @@ fn record_tool_output(
     inner: &EngineInner,
     batch: &Batch,
     call: &crate::model::ToolCall,
-    output: ToolOutput,
+    mut output: ToolOutput,
     messages: &mut Vec<Message>,
     emitter: &mut EventEmitter,
 ) -> Result<(), EngineError> {
+    if output.content.len() > inner.config.max_output_bytes {
+        let original_bytes = output.content.len();
+        output.content.truncate(inner.config.max_output_bytes);
+        output.summary = format!(
+            "{} (truncated by core from {} to {} bytes)",
+            output.summary, original_bytes, inner.config.max_output_bytes
+        );
+        if let Value::Object(metadata) = &mut output.metadata {
+            metadata.insert("core_truncated".into(), Value::Bool(true));
+            metadata.insert("original_bytes".into(), Value::from(original_bytes));
+            metadata.insert(
+                "max_output_bytes".into(),
+                Value::from(inner.config.max_output_bytes),
+            );
+        }
+    }
     let detail = inner.put_detail(output.kind, &output.content)?;
     inner.append(TaskEvent::ToolResulted {
         turn_id: batch.turn_id,
@@ -1715,44 +1671,6 @@ async fn execute_host_tool(
     match tool.execute_with_context(args, context).await {
         Ok(output) => output,
         Err(err) => ToolOutput::error(DetailKind::ToolError, err.to_string()),
-    }
-}
-
-async fn execute_confined_tool(
-    inner: &EngineInner,
-    name: &str,
-    args: Value,
-    effect: ToolEffect,
-    skip_os_sandbox: bool,
-) -> ToolOutput {
-    let Some(kind) = sandbox::worker_kind(effect) else {
-        return ToolOutput::error(
-            DetailKind::ToolError,
-            format!("tool `{name}` has no confined worker route"),
-        );
-    };
-    let policy = sandbox::policy_from_profile(&inner.config.profile);
-    let action = sandbox::ConfinedAction {
-        tool: name.to_owned(),
-        args,
-        workspace_root: inner.config.workspace_root.clone(),
-        max_output_bytes: inner.config.max_output_bytes,
-        timeout: inner.config.tool_timeout,
-        worker_path: inner.config.worker_path.clone(),
-        skip_os_sandbox,
-    };
-    match sandbox::platform_sandbox()
-        .run_confined(kind, &policy, action)
-        .await
-    {
-        Ok(output) => output,
-        Err(err) => {
-            let reason = match &err {
-                ToolError::WorkerUnavailable { .. } => ErrorReason::WorkerMissing,
-                _ => ErrorReason::ToolFailed,
-            };
-            ToolOutput::error(DetailKind::ToolError, err.to_string()).with_error_reason(reason)
-        }
     }
 }
 
@@ -2290,13 +2208,6 @@ fn close_terminal_pending_calls(inner: &EngineInner) -> Result<(), EngineError> 
     Ok(())
 }
 
-fn prepare_workspace(path: &Path) -> Result<(), EngineError> {
-    std::fs::create_dir_all(path).map_err(|source| EngineError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -2344,98 +2255,44 @@ mod tests {
     }
 
     #[test]
-    fn default_workspace_is_cwd_not_nested_under_taskdir() {
-        let dir = tempdir().unwrap();
-        let config = EngineConfig::new(dir.path());
-        assert_eq!(config.workspace_root, std::env::current_dir().unwrap());
-        assert!(!config.workspace_root.starts_with(dir.path()));
-    }
-
-    #[test]
-    fn approval_matrix_uses_effect_and_mode() {
+    fn approval_plan_honors_policy_decisions_and_remembering() {
         let empty = HashSet::new();
         let mut approved = HashSet::new();
-        approved.insert("write_file".to_owned());
+        approved.insert("mutate".to_owned());
 
         assert!(matches!(
-            approval_plan(
-                ToolEffect::ReadOnly,
-                ApprovalMode::ReadOnly,
-                false,
-                "read_file",
-                &empty
-            ),
+            approval_plan(PolicyDecision::Allow, "inspect", &empty),
             ApprovalPlan::Run
         ));
         assert!(matches!(
             approval_plan(
-                ToolEffect::Write,
-                ApprovalMode::ReadOnly,
-                true,
-                "write_file",
+                PolicyDecision::Deny {
+                    reason: "blocked".into()
+                },
+                "mutate",
                 &empty
             ),
-            ApprovalPlan::Reject
+            ApprovalPlan::Reject(reason) if reason == "blocked"
+        ));
+        assert!(matches!(
+            approval_plan(PolicyDecision::Confirm { remember: true }, "mutate", &empty),
+            ApprovalPlan::Ask { remember: true }
         ));
         assert!(matches!(
             approval_plan(
-                ToolEffect::Write,
-                ApprovalMode::ReadOnly,
-                false,
-                "write_file",
-                &empty
-            ),
-            ApprovalPlan::Reject
-        ));
-        assert!(matches!(
-            approval_plan(
-                ToolEffect::Write,
-                ApprovalMode::OnRequest,
-                false,
-                "write_file",
-                &empty
-            ),
-            ApprovalPlan::Ask
-        ));
-        assert!(matches!(
-            approval_plan(
-                ToolEffect::Write,
-                ApprovalMode::OnRequest,
-                false,
-                "write_file",
+                PolicyDecision::Confirm { remember: true },
+                "mutate",
                 &approved
             ),
             ApprovalPlan::Run
         ));
         assert!(matches!(
             approval_plan(
-                ToolEffect::Shell,
-                ApprovalMode::OnRequest,
-                false,
-                "shell",
+                PolicyDecision::Confirm { remember: false },
+                "mutate",
                 &approved
             ),
-            ApprovalPlan::Ask
-        ));
-        assert!(matches!(
-            approval_plan(
-                ToolEffect::Write,
-                ApprovalMode::FullAccess,
-                true,
-                "write_file",
-                &approved
-            ),
-            ApprovalPlan::Ask
-        ));
-        assert!(matches!(
-            approval_plan(
-                ToolEffect::Network,
-                ApprovalMode::FullAccess,
-                false,
-                "http_request",
-                &empty
-            ),
-            ApprovalPlan::Run
+            ApprovalPlan::Ask { remember: false }
         ));
     }
 
@@ -2520,23 +2377,5 @@ mod tests {
         }
         let envelope = handle.export(None).await.unwrap();
         assert!(envelope.payload.taskline.len() >= 4);
-    }
-
-    #[test]
-    fn default_workspace_is_the_cwd_and_is_not_the_taskdir() {
-        let dir = tempdir().unwrap();
-        let taskdir = dir.path().join("task");
-        let config = EngineConfig::new(&taskdir);
-        assert_eq!(
-            config.workspace_root,
-            std::env::current_dir().unwrap(),
-            "default workspace must be the cwd, not taskdir/workspace"
-        );
-        crate::tools::permission::validate_profile(
-            &config.profile,
-            &taskdir,
-            &config.workspace_root,
-        )
-        .expect("default config must not fail the taskdir/workspace intersection check");
     }
 }

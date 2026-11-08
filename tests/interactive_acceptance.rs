@@ -211,7 +211,7 @@ impl Tool for ConfirmTool {
     }
 
     fn effect(&self) -> ToolEffect {
-        ToolEffect::Write
+        ToolEffect::SideEffect
     }
 
     async fn execute(&self, _args: serde_json::Value) -> Result<ToolOutput, mako_core::ToolError> {
@@ -230,7 +230,7 @@ fn registry(tool: impl Tool + 'static) -> ToolRegistry {
 }
 
 fn open_engine(root: &Path, model: Arc<dyn ModelClient>, tools: ToolRegistry) -> Engine {
-    let config = EngineConfig::new(root.join("task")).with_workspace_root(root.join("ws"));
+    let config = EngineConfig::new(root.join("task"));
     Engine::new(config, model, tools).unwrap()
 }
 
@@ -446,8 +446,7 @@ async fn steering_joins_the_next_step_journals_and_replays() {
     let replay_root = tempdir().unwrap();
     let replay_model = ScriptModel::new(vec![ModelReply::text("after")]);
     let replay_engine = Engine::load(
-        EngineConfig::new(replay_root.path().join("task"))
-            .with_workspace_root(replay_root.path().join("ws")),
+        EngineConfig::new(replay_root.path().join("task")),
         replay_model.clone(),
         registry(EchoTool::new()),
         &envelope,
@@ -512,8 +511,7 @@ async fn steering_does_not_bypass_the_turn_budget() {
             "echo",
             json!({}),
         )])]);
-    let mut config =
-        EngineConfig::new(temp.path().join("task")).with_workspace_root(temp.path().join("ws"));
+    let mut config = EngineConfig::new(temp.path().join("task"));
     config.max_turns = 1;
     let engine = Engine::new(config, model, registry(EchoTool::new())).unwrap();
     let (handle, mut stream) = engine.submit("go".into()).await.unwrap();

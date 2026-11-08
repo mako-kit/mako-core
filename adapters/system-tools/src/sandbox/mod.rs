@@ -10,18 +10,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::tools::{Profile, Tool, ToolConfig, ToolEffect, ToolError, ToolOutput};
+use crate::config::ToolConfig;
+use mako_core::{Tool, ToolError, ToolOutput};
 
 pub mod policy;
-mod process;
+pub(crate) mod process;
 pub mod protocol;
-
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-mod unsupported;
 
 pub use policy::SandboxPolicy;
 pub use protocol::{
@@ -38,7 +32,6 @@ pub struct ConfinedAction {
     pub max_output_bytes: usize,
     pub timeout: Duration,
     pub worker_path: Option<PathBuf>,
-    pub skip_os_sandbox: bool,
 }
 
 #[async_trait]
@@ -52,32 +45,11 @@ pub trait Sandbox: Send + Sync {
 }
 
 pub fn platform_sandbox() -> Box<dyn Sandbox> {
-    #[cfg(target_os = "macos")]
-    {
-        Box::new(macos::SeatbeltSandbox)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        Box::new(linux::LandlockSandbox)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Box::new(unsupported::UnsupportedSandbox)
-    }
+    crate::platform::sandbox()
 }
 
 pub fn platform_supported() -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux"))
-}
-
-pub fn worker_kind(effect: ToolEffect) -> Option<WorkerKind> {
-    match effect {
-        ToolEffect::ReadOnly => None,
-        ToolEffect::Write => Some(WorkerKind::File),
-        ToolEffect::Shell => Some(WorkerKind::Shell),
-        ToolEffect::Network => Some(WorkerKind::Http),
-        ToolEffect::SideEffect => None,
-    }
+    crate::platform::sandbox_supported()
 }
 
 pub(crate) fn build_request(
@@ -98,15 +70,11 @@ pub(crate) fn build_request(
         shell_allow_network: policy.shell_allow_network,
         http_allow_ips: policy.http_allow_ips.clone(),
         host_sandbox: policy.host_sandbox,
-        skip_os_sandbox: action.skip_os_sandbox,
+        skip_os_sandbox: false,
         seatbelt_profile: None,
         timeout_ms: action.timeout.as_millis().min(u64::MAX as u128) as u64,
         max_output_bytes: action.max_output_bytes,
     }
-}
-
-pub fn policy_from_profile(profile: &Profile) -> SandboxPolicy {
-    SandboxPolicy::from(profile)
 }
 
 /// Runs inside `mako-worker` after it has read the request and before any tool
@@ -114,19 +82,7 @@ pub fn policy_from_profile(profile: &Profile) -> SandboxPolicy {
 /// Linux and Seatbelt on macOS. A failure is fatal to the worker request; the
 /// tool is never executed unsandboxed.
 pub fn apply_worker_os_policy(request: &WorkerRequest) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::apply_worker_policy(request)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::apply_worker_policy(request)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = request;
-        Ok(())
-    }
+    crate::platform::apply_worker_policy(request)
 }
 
 pub async fn execute_worker_request(request: WorkerRequest) -> Result<ToolOutput, ToolError> {
@@ -196,17 +152,6 @@ fn validate_worker_tool(request: &WorkerRequest) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn platform_shell_tool(config: ToolConfig) -> Result<Box<dyn crate::tools::Tool>, ToolError> {
-    #[cfg(target_os = "macos")]
-    {
-        Ok(Box::new(crate::tools::macos::shell::ShellTool::new(config)))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = config;
-        Err(ToolError::failed(
-            "shell",
-            "shell is not available in this mako-core platform build",
-        ))
-    }
+fn platform_shell_tool(config: ToolConfig) -> Result<Box<dyn Tool>, ToolError> {
+    crate::platform::shell_tool(config)
 }

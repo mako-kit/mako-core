@@ -187,11 +187,11 @@ mod tests {
                 "content": [{"type": "text", "text": "hello"}],
                 "structuredContent": {"n": 1}
             }),
-            ToolEffect::Network,
+            ToolEffect::SideEffect,
         )
         .await;
         assert_eq!(success.spec().name, "mcp__demo__echo");
-        assert_eq!(success.effect(), ToolEffect::Network);
+        assert_eq!(success.effect(), ToolEffect::SideEffect);
         let output = success.execute(json!({})).await.unwrap();
         assert!(!output.is_error);
         assert_eq!(output.content, b"hello");
@@ -199,7 +199,7 @@ mod tests {
 
         let failure = tool(
             json!({"content": [{"type": "text", "text": "bad"}], "isError": true}),
-            ToolEffect::Network,
+            ToolEffect::SideEffect,
         )
         .await;
         let output = failure.execute(json!({})).await.unwrap();
@@ -222,7 +222,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
             },
             conn,
-            ToolEffect::Network,
+            ToolEffect::SideEffect,
             Duration::from_millis(5),
         )
         .unwrap();

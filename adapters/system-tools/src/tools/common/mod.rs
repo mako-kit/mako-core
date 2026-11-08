@@ -9,7 +9,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::tools::{ToolConfig, ToolError};
+use crate::config::ToolConfig;
+use mako_core::ToolError;
 
 pub(super) fn required_string(args: &Value, tool: &str, field: &str) -> Result<String, ToolError> {
     args.get(field)
@@ -31,7 +32,7 @@ fn validate_relative(path: &str) -> Result<PathBuf, ToolError> {
         match component {
             Component::Normal(_) | Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(ToolError::PathOutsideWorkspace(path.to_path_buf()));
+                return Err(outside_workspace(path));
             }
         }
     }
@@ -54,7 +55,7 @@ pub(super) fn resolve_existing(config: &ToolConfig, path: &str) -> Result<PathBu
         source,
     })?;
     if !canonical.starts_with(&root) {
-        return Err(ToolError::PathOutsideWorkspace(PathBuf::from(path)));
+        return Err(outside_workspace(path));
     }
     Ok(canonical)
 }
@@ -74,7 +75,7 @@ pub(super) fn resolve_for_write(config: &ToolConfig, path: &str) -> Result<PathB
                 source,
             })?;
             if !canonical.starts_with(&root) {
-                return Err(ToolError::PathOutsideWorkspace(PathBuf::from(path)));
+                return Err(outside_workspace(path));
             }
             return Ok(canonical);
         }
@@ -97,7 +98,7 @@ pub(super) fn resolve_for_write(config: &ToolConfig, path: &str) -> Result<PathB
                 source,
             })?;
             if !canonical_parent.starts_with(&root) {
-                return Err(ToolError::PathOutsideWorkspace(PathBuf::from(path)));
+                return Err(outside_workspace(path));
             }
             break;
         }
@@ -105,4 +106,11 @@ pub(super) fn resolve_for_write(config: &ToolConfig, path: &str) -> Result<PathB
     }
 
     Ok(candidate)
+}
+
+fn outside_workspace(path: impl AsRef<Path>) -> ToolError {
+    ToolError::PermissionDenied {
+        tool: "filesystem".into(),
+        message: format!("path is outside the workspace: {}", path.as_ref().display()),
+    }
 }

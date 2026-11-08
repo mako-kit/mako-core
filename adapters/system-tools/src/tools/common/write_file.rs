@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::Write;
 
-use crate::taskmemo::detailbook::DetailKind;
-use crate::tools::{Tool, ToolConfig, ToolEffect, ToolError, ToolOutput, ToolSpec};
+use crate::config::ToolConfig;
+use mako_core::{DetailKind, Tool, ToolEffect, ToolError, ToolOutput, ToolSpec};
 
 use super::{required_string, resolve_for_write};
 
@@ -43,7 +43,7 @@ impl Tool for WriteFileTool {
     }
 
     fn effect(&self) -> ToolEffect {
-        ToolEffect::Write
+        ToolEffect::SideEffect
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError> {
@@ -94,7 +94,7 @@ impl Tool for WriteFileTool {
 mod tests {
     use super::*;
     use crate::tools::common::read_file::ReadFileTool;
-    use crate::tools::Tool;
+    use mako_core::Tool;
     use std::path::Path;
     use std::time::Duration;
     use tempfile::tempdir;

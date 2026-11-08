@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::process::Command;
 
-use crate::taskmemo::detailbook::DetailKind;
-use crate::tools::{Tool, ToolConfig, ToolEffect, ToolError, ToolOutput, ToolSpec};
+use crate::config::ToolConfig;
+use mako_core::{DetailKind, ErrorReason, Tool, ToolEffect, ToolError, ToolOutput, ToolSpec};
 
 pub struct ShellTool {
     spec: ToolSpec,
@@ -43,7 +43,7 @@ impl Tool for ShellTool {
     }
 
     fn effect(&self) -> ToolEffect {
-        ToolEffect::Shell
+        ToolEffect::SideEffect
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError> {
@@ -104,7 +104,7 @@ impl Tool for ShellTool {
             content,
             kind: DetailKind::ShellOutput,
             is_error: !success,
-            error_reason: (!success).then_some(crate::event::ErrorReason::ToolFailed),
+            error_reason: (!success).then_some(ErrorReason::ToolFailed),
             summary,
             metadata: json!({
                 "command": command_text,
@@ -132,7 +132,10 @@ fn resolve_cwd(config: &ToolConfig, cwd: Option<&str>) -> Result<PathBuf, ToolEr
             .components()
             .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
     {
-        return Err(ToolError::PathOutsideWorkspace(relative.to_path_buf()));
+        return Err(ToolError::PermissionDenied {
+            tool: "shell".into(),
+            message: format!("cwd is outside the workspace: {}", relative.display()),
+        });
     }
     let candidate = root.join(relative);
     let canonical = std::fs::canonicalize(&candidate).map_err(|source| ToolError::Io {
@@ -140,7 +143,10 @@ fn resolve_cwd(config: &ToolConfig, cwd: Option<&str>) -> Result<PathBuf, ToolEr
         source,
     })?;
     if !canonical.starts_with(&root) {
-        return Err(ToolError::PathOutsideWorkspace(relative.to_path_buf()));
+        return Err(ToolError::PermissionDenied {
+            tool: "shell".into(),
+            message: format!("cwd is outside the workspace: {}", relative.display()),
+        });
     }
     Ok(canonical)
 }

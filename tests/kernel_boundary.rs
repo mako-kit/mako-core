@@ -57,3 +57,23 @@ fn the_kernel_does_not_import_concrete_tool_implementations() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn core_manifest_has_no_system_adapter_or_os_policy_dependencies() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let package = manifest
+        .split("[dependencies]")
+        .nth(1)
+        .unwrap()
+        .split("[dev-dependencies]")
+        .next()
+        .unwrap();
+    for forbidden in ["mako-system-tools", "ipnet", "libc"] {
+        assert!(
+            !package.contains(forbidden),
+            "pure core must not directly depend on {forbidden}"
+        );
+    }
+    assert!(manifest.contains("default-members = [\".\"]"));
+}

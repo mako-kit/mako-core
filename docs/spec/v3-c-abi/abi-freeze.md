@@ -82,8 +82,12 @@
 - 未知字段被忽略（前向兼容）；已定义字段的类型与语义不可变。
 - 图片输入二进制帧（`u32` 数量 + 逐项 `u8` kind / `u16` mime / `u32` data 长度前缀）冻结；
   上限 16 张、单张 8 MiB、合计 32 MiB。
-- 宿主传入的图片路径由宿主负责，不过 agent 的 read_paths / cred_denylist。
-- `builtin_tools` 缺省 `true` 保持旧行为；设为 `false` 时不装配平台默认工具。
+- 宿主传入的图片路径和访问策略由宿主负责；pure core 不解析 path。
+- 为避免旧调用静默失去能力，`builtin_tools` 缺省仍解码为 `true`，但 pure core 对显式或
+  缺省的 `true` 返回 `MAKO_ERR_INVALID_ARG`；宿主必须显式设为 `false` 并注册能力。
+- `workspace_root / read_paths / write_paths / cred_denylist / shell_allow_network /
+  http_allow_ips / escape_hatch_tools / worker_path / host_sandbox` 只要出现就返回
+  `MAKO_ERR_INVALID_ARG`，不得静默忽略。
 
 ## 6. 宿主工具增量契约
 

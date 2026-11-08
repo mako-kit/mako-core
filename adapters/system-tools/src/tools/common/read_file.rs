@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 use std::fs::File;
 use std::io::Read;
 
-use crate::taskmemo::detailbook::DetailKind;
-use crate::tools::{Tool, ToolConfig, ToolEffect, ToolError, ToolExecution, ToolOutput, ToolSpec};
+use crate::config::ToolConfig;
+use mako_core::{DetailKind, Tool, ToolEffect, ToolError, ToolOutput, ToolSpec};
 
 use super::{required_string, resolve_existing};
 
@@ -42,11 +42,7 @@ impl Tool for ReadFileTool {
     }
 
     fn effect(&self) -> ToolEffect {
-        ToolEffect::ReadOnly
-    }
-
-    fn execution(&self) -> ToolExecution {
-        ToolExecution::InProcess
+        ToolEffect::SideEffect
     }
 
     async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError> {

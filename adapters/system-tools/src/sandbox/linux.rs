@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
-use crate::tools::permission::canonicalize_lenient;
-use crate::tools::{HostSandbox, ToolError, ToolOutput};
+use crate::config::canonicalize_lenient;
+use crate::HostSandbox;
+use mako_core::{ToolError, ToolOutput};
 
-use super::process::{self, LaunchSpec};
-use super::{build_request, ConfinedAction, Sandbox, SandboxPolicy, WorkerKind, WorkerRequest};
+use crate::sandbox::process::{self, LaunchSpec};
+use crate::sandbox::{
+    build_request, ConfinedAction, Sandbox, SandboxPolicy, WorkerKind, WorkerRequest,
+};
 
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
@@ -76,14 +79,13 @@ impl Sandbox for LandlockSandbox {
             WorkerKind::File => false,
         };
 
-        let (program, args) =
-            if policy.host_sandbox == HostSandbox::Delegated || action.skip_os_sandbox {
-                (worker, Vec::new())
-            } else if network_enabled {
-                (worker, Vec::new())
-            } else {
-                command_without_network(worker, &action.tool)?
-            };
+        let (program, args) = if policy.host_sandbox == HostSandbox::Delegated {
+            (worker, Vec::new())
+        } else if network_enabled {
+            (worker, Vec::new())
+        } else {
+            command_without_network(worker, &action.tool)?
+        };
 
         let response = process::run(LaunchSpec {
             program,

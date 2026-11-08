@@ -1,6 +1,6 @@
 # mako-core 宿主工具接缝
 
-> 状态：宿主工具接缝已在 `d5f7ae3` 落地并冻结为 23 个 C ABI 符号；第 9 节定义下一步“纯 core + 系统适配包”拆分，尚未进入实现。本文不改 agent 循环，不承载 CAD/CAM、工程或设备业务。
+> 状态：宿主工具接缝已在 `d5f7ae3` 落地并冻结为 23 个 C ABI 符号；第 9 节的“纯 core + 系统适配包”拆分已实现。本文不改 agent 循环，不承载 CAD/CAM、工程或设备业务。
 
 ## 1. 场景与范围
 
@@ -210,7 +210,7 @@ int32_t mako_complete_host_tool(
 
 ```text
 mako-core/                              # package mako-core: pure brain + cdylib
-  Cargo.toml                            # [package] + [workspace]
+  Cargo.toml                            # [package] + [workspace], default-members=["."]
   src/tools/                            # generic contracts/broker/policy only
   adapters/system-tools/                # package mako-system-tools
     src/lib.rs                          # SystemToolsConfig + default_registry
@@ -256,7 +256,7 @@ core 必须在持久化和注入模型上下文前，对所有 route 的 tool re
 
 `mako-system-tools` 提供 `SystemToolsConfig` 和 `default_registry(&SystemToolsConfig)`，并拥有 workspace root、读写/credential 路径、shell network、HTTP allowlist、worker path、sandbox、adapter timeout/output limit 及保留的 escape-hatch policy。所有平台 `cfg` 集中在一个 adapter platform module；adapter 在执行系统工具前完成 path/IP enforcement，在不支持的平台 fail closed。
 
-根包不再直接依赖仅为系统执行使用的 `ipnet`、`libc` 或 Tokio `process`；`reqwest` 因 OpenAI model client 仍留在 core。系统/sandbox/worker 测试移入 adapter；root acceptance 只保留纯 core 行为，并以 fake in-process/host tools 覆盖审批、取消和结果限制。
+根包不再直接依赖仅为系统执行使用的 `ipnet` 或 `libc`；`reqwest` 因 OpenAI model client 仍留在 core。Tokio `process` 仍由本次明确保留的 MCP stdio transport 使用，不能为了表面依赖数字移除。系统/sandbox/worker 测试移入 adapter；root acceptance 只保留纯 core 行为，并以 fake in-process/host tools 覆盖审批、取消和结果限制。
 
 ### 9.4 冻结 C ABI 与旧宿主迁移
 
@@ -273,7 +273,7 @@ Rust 调用方把 `mako_core::default_registry` / `ToolConfig` 迁到 `mako_syst
 
 ### 9.5 实现门禁与检查命令
 
-实现阶段必须通过：
+实现必须通过：
 
 ```sh
 cargo fmt --all --check
@@ -294,4 +294,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 `c_abi_consumer_smoke` 必须实际编译一个包含 `include/mako_core.h` 的最小 C consumer，链接/加载生成的 cdylib，并验证 23 个冻结符号可达，以及 `builtin_tools=false -> register fake host manifest` 可用；不得依赖真实模型、网络、截图或录屏。该 smoke 同时覆盖 `builtin_tools=true` 和旧系统字段的明确拒绝。
 
-依赖门禁还要确认：`mako-core` 不依赖 `mako-system-tools`，不再直接依赖 `ipnet` / `libc`，adapter 到 core 只有单向边；`cargo build -p mako-system-tools --bin mako-worker` 可构建 worker。外部 CLI 在其仓内另行运行现有 build/test，确保只切换 adapter import 和配置。未在 iOS/Android target 上实际编译前，不宣称支持这些平台。
+依赖门禁还要确认：`mako-core` 不依赖 `mako-system-tools`，不再直接依赖 `ipnet` / `libc`，adapter 到 core 只有单向边；根 workspace 的 `default-members=["."]` 保证现有 `cargo build --release` 只构建 pure core cdylib，`cargo build -p mako-system-tools --bin mako-worker` 才显式构建 worker。外部 CLI 在其仓内另行运行现有 build/test，确保只切换 adapter import 和配置。未在 iOS/Android target 上实际编译前，不宣称支持这些平台。
+
+旧 root `mako` 二进制不复制到 adapter：正式承接点是兄弟包 `mako-kit/mako-cli` 的 `cargo build` / `cargo test`。旧 `cli_crash_recovery` 用例依赖已退役 CLI 私有的 `--crash-after-event` 开关，不作为新 CLI 通过项冒充保留；其 durable journal/pending-call 机制由 core 的 `multi_turn_acceptance` 和 `engine_acceptance` 继续覆盖。原 `sandbox_acceptance` 则完整迁入 adapter，不能删除或跳过来换取绿灯。

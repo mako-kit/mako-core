@@ -4,16 +4,15 @@ use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ipnet::IpNet;
 use serde::Deserialize;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::taskmemo::TaskInput;
 use crate::{
-    assemble_with, default_registry, ApprovalMode, AssembledCapabilities, CapabilitySpec, Decision,
-    Engine, EngineConfig, HostSandbox, HostToolPoll, McpConnector, McpServerSpec, ModelClient,
-    OpenAiClient, RunStatus, StdioConnector, ToolEffect, ToolRegistry,
+    assemble_with, ApprovalMode, AssembledCapabilities, CapabilitySpec, Decision, Engine,
+    EngineConfig, HostToolPoll, McpConnector, McpServerSpec, ModelClient, OpenAiClient, RunStatus,
+    SimpleToolPolicy, StdioConnector, ToolEffect, ToolPolicy, ToolRegistry,
 };
 
 use super::errors::*;
@@ -24,7 +23,7 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_MODEL: &str = "gpt-4o-mini";
 
 #[derive(Debug, Deserialize)]
-struct CabiConfig {
+pub(super) struct CabiConfig {
     taskdir: String,
     #[serde(default)]
     workspace_root: Option<String>,
@@ -107,7 +106,7 @@ fn default_true() -> bool {
     true
 }
 
-fn parse_config(raw: &str) -> CabiResult<CabiConfig> {
+pub(super) fn parse_config(raw: &str) -> CabiResult<CabiConfig> {
     let config: CabiConfig = serde_json::from_str(raw)
         .map_err(|err| CabiError::invalid(format!("invalid config JSON: {err}")))?;
     if config.taskdir.trim().is_empty() {
@@ -119,13 +118,10 @@ fn parse_config(raw: &str) -> CabiResult<CabiConfig> {
     if config.model.trim().is_empty() {
         return Err(CabiError::invalid("config.model must not be empty"));
     }
-    if config
-        .workspace_root
-        .as_ref()
-        .is_some_and(|value| value.trim().is_empty())
-    {
+    reject_legacy_system_config(&config)?;
+    if config.builtin_tools {
         return Err(CabiError::invalid(
-            "config.workspace_root must not be empty when present",
+            "config.builtin_tools=true is no longer supported by pure mako-core; set builtin_tools=false and register host tools, or use the Rust mako-system-tools adapter",
         ));
     }
     if config
@@ -138,6 +134,26 @@ fn parse_config(raw: &str) -> CabiResult<CabiConfig> {
         ));
     }
     Ok(config)
+}
+
+fn reject_legacy_system_config(config: &CabiConfig) -> CabiResult<()> {
+    let legacy = [
+        ("workspace_root", config.workspace_root.is_some()),
+        ("read_paths", config.read_paths.is_some()),
+        ("write_paths", config.write_paths.is_some()),
+        ("cred_denylist", config.cred_denylist.is_some()),
+        ("shell_allow_network", config.shell_allow_network.is_some()),
+        ("http_allow_ips", config.http_allow_ips.is_some()),
+        ("escape_hatch_tools", config.escape_hatch_tools.is_some()),
+        ("worker_path", config.worker_path.is_some()),
+        ("host_sandbox", config.host_sandbox.is_some()),
+    ];
+    if let Some((field, _)) = legacy.into_iter().find(|(_, present)| *present) {
+        return Err(CabiError::invalid(format!(
+            "config.{field} is a legacy system-tools field and is not accepted by pure mako-core; remove it and configure the host or mako-system-tools adapter"
+        )));
+    }
+    Ok(())
 }
 
 fn capability_spec(config: &CabiConfig) -> CabiResult<CapabilitySpec> {
@@ -211,62 +227,29 @@ fn build_runtime() -> CabiResult<Arc<Runtime>> {
         .map_err(|err| CabiError::internal(format!("failed to create tokio runtime: {err}")))
 }
 
-fn build_parts(
-    config: &CabiConfig,
-) -> CabiResult<(
-    EngineConfig,
-    Arc<dyn ModelClient>,
-    ToolRegistry,
-    CapabilitySpec,
-)> {
+struct BaseEngineParts {
+    engine_config: EngineConfig,
+    model: Arc<dyn ModelClient>,
+    tools: ToolRegistry,
+    capabilities: CapabilitySpec,
+    policy: Arc<dyn ToolPolicy>,
+}
+
+fn build_parts(config: &CabiConfig) -> CabiResult<BaseEngineParts> {
     let mut engine_config = EngineConfig::new(PathBuf::from(&config.taskdir));
-    if let Some(workspace_root) = &config.workspace_root {
-        engine_config = engine_config.with_workspace_root(workspace_root);
-    }
-    let mut profile = engine_config.profile.clone();
-    if let Some(mode) = &config.approval_mode {
-        profile.approval_mode = mode.parse::<ApprovalMode>().map_err(CabiError::invalid)?;
-    }
-    if let Some(value) = &config.allowed_tools {
-        profile.allowed_tools = checked_strings("allowed_tools", value)?;
-    }
-    if let Some(value) = &config.read_paths {
-        profile.read_paths = checked_paths("read_paths", value)?;
-    }
-    if let Some(value) = &config.write_paths {
-        profile.write_paths = checked_paths("write_paths", value)?;
-    }
-    if let Some(value) = &config.cred_denylist {
-        profile.cred_denylist = checked_paths("cred_denylist", value)?;
-    }
-    if let Some(value) = config.shell_allow_network {
-        profile.shell_allow_network = value;
-    }
-    if let Some(value) = &config.http_allow_ips {
-        profile.http_allow_ips = value
-            .iter()
-            .map(|value| {
-                value.parse::<IpNet>().map_err(|err| {
-                    CabiError::invalid(format!("invalid http_allow_ips entry `{value}`: {err}"))
-                })
-            })
-            .collect::<CabiResult<Vec<_>>>()?;
-    }
-    if let Some(value) = &config.escape_hatch_tools {
-        profile.escape_hatch_tools = checked_strings("escape_hatch_tools", value)?;
-    }
-    if let Some(value) = &config.host_sandbox {
-        profile.host_sandbox = value.parse::<HostSandbox>().map_err(CabiError::invalid)?;
-    }
-    engine_config.profile = profile;
-    if let Some(value) = &config.worker_path {
-        if value.trim().is_empty() {
-            return Err(CabiError::invalid(
-                "config.worker_path must not be empty when present",
-            ));
-        }
-        engine_config.worker_path = Some(PathBuf::from(value));
-    }
+    let approval_mode = config
+        .approval_mode
+        .as_deref()
+        .unwrap_or("on-request")
+        .parse::<ApprovalMode>()
+        .map_err(CabiError::invalid)?;
+    let allowed_tools = config
+        .allowed_tools
+        .as_deref()
+        .map(|values| checked_strings("allowed_tools", values))
+        .transpose()?
+        .unwrap_or_default();
+    let policy: Arc<dyn ToolPolicy> = Arc::new(SimpleToolPolicy::new(allowed_tools, approval_mode));
     if let Some(system_prompt) = &config.system_prompt {
         engine_config.system_prompt = system_prompt.clone();
     }
@@ -311,29 +294,15 @@ fn build_parts(
         .with_image_support(config.image_support)
         .with_timeout(engine_config.model_timeout);
     let model: Arc<dyn ModelClient> = Arc::new(client);
-    let tools = if config.builtin_tools {
-        default_registry(&engine_config.tool_config())
-            .map_err(|err| CabiError::internal(format!("failed to build tool registry: {err}")))?
-    } else {
-        ToolRegistry::new()
-    };
+    let tools = ToolRegistry::new();
     let capabilities = capability_spec(config)?;
-    Ok((engine_config, model, tools, capabilities))
-}
-
-fn checked_paths(field: &str, values: &[String]) -> CabiResult<Vec<PathBuf>> {
-    values
-        .iter()
-        .map(|value| {
-            if value.trim().is_empty() {
-                Err(CabiError::invalid(format!(
-                    "{field} entries must not be empty"
-                )))
-            } else {
-                Ok(PathBuf::from(value))
-            }
-        })
-        .collect()
+    Ok(BaseEngineParts {
+        engine_config,
+        model,
+        tools,
+        capabilities,
+        policy,
+    })
 }
 
 fn checked_strings(field: &str, values: &[String]) -> CabiResult<Vec<String>> {
@@ -375,6 +344,7 @@ pub(crate) struct EngineParts {
     pub(crate) registry: ToolRegistry,
     pub(crate) connections: Vec<Arc<crate::capability::McpConnection>>,
     pub(crate) image_support: bool,
+    pub(crate) policy: Arc<dyn ToolPolicy>,
 }
 
 pub(crate) fn build_engine_parts(
@@ -383,7 +353,13 @@ pub(crate) fn build_engine_parts(
     connector: &dyn McpConnector,
 ) -> CabiResult<EngineParts> {
     let config = parse_config(config_json)?;
-    let (mut engine_config, model, tools, capabilities) = build_parts(&config)?;
+    let BaseEngineParts {
+        mut engine_config,
+        model,
+        tools,
+        capabilities,
+        policy,
+    } = build_parts(&config)?;
     let base_prompt = engine_config.system_prompt.clone();
     let assembled: AssembledCapabilities = rt
         .block_on(assemble_with(
@@ -403,6 +379,7 @@ pub(crate) fn build_engine_parts(
         registry,
         connections,
         image_support: config.image_support,
+        policy,
     })
 }
 
@@ -413,8 +390,13 @@ fn create_engine_with(
 ) -> CabiResult<()> {
     let rt = build_runtime()?;
     let parts = build_engine_parts(config_json, &rt, connector)?;
-    let engine = Engine::new(parts.engine_config, parts.model, parts.registry)
-        .map_err(CabiError::from_engine)?;
+    let engine = Engine::new_with_policy(
+        parts.engine_config,
+        parts.model,
+        parts.registry,
+        parts.policy,
+    )
+    .map_err(CabiError::from_engine)?;
     let handle = Box::new(MakoEngine {
         engine,
         rt,
@@ -438,11 +420,12 @@ fn load_engine_with(
 ) -> CabiResult<()> {
     let rt = build_runtime()?;
     let parts = build_engine_parts(config_json, &rt, connector)?;
-    let engine = Engine::load_json(
+    let engine = Engine::load_json_with_policy(
         parts.engine_config,
         parts.model,
         parts.registry,
         envelope_json,
+        parts.policy,
     )
     .map_err(CabiError::from_engine)?;
     let handle = Box::new(MakoEngine {

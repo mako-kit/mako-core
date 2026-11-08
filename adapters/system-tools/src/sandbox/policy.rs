@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use ipnet::IpNet;
 
-use crate::tools::{HostSandbox, Profile};
+use crate::{HostSandbox, SystemToolsConfig};
 
 #[derive(Debug, Clone)]
 pub struct SandboxPolicy {
@@ -16,8 +16,8 @@ pub struct SandboxPolicy {
     pub host_sandbox: HostSandbox,
 }
 
-impl From<&Profile> for SandboxPolicy {
-    fn from(profile: &Profile) -> Self {
+impl From<&SystemToolsConfig> for SandboxPolicy {
+    fn from(profile: &SystemToolsConfig) -> Self {
         Self {
             read_paths: profile.read_paths.clone(),
             cred_denylist: profile.cred_denylist.clone(),

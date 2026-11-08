@@ -2,10 +2,15 @@
 
 use async_trait::async_trait;
 
-use crate::tools::{HostSandbox, ToolError, ToolOutput};
+use crate::HostSandbox;
+use mako_core::{ToolError, ToolOutput};
 
-use super::process::{self, LaunchSpec};
-use super::{build_request, ConfinedAction, Sandbox, SandboxPolicy, WorkerKind};
+use crate::sandbox::process::{self, LaunchSpec};
+use crate::sandbox::{build_request, ConfinedAction, Sandbox, SandboxPolicy, WorkerKind};
+
+pub(crate) fn apply_worker_policy(_request: &crate::sandbox::WorkerRequest) -> Result<(), String> {
+    Ok(())
+}
 
 pub(crate) struct UnsupportedSandbox;
 

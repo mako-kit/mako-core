@@ -187,7 +187,7 @@ impl Tool for ConfirmTool {
     }
 
     fn effect(&self) -> ToolEffect {
-        ToolEffect::Write
+        ToolEffect::SideEffect
     }
 
     async fn execute(&self, _args: Value) -> Result<ToolOutput, crate::ToolError> {
@@ -680,7 +680,8 @@ fn create_returns_null_on_failure_and_creates_an_idle_engine() {
     let config = json!({
         "taskdir": temp.path().join("task").to_string_lossy(),
         "base_url": "http://127.0.0.1:1/v1",
-        "model": "fake"
+        "model": "fake",
+        "builtin_tools": false
     })
     .to_string();
     assert_eq!(
@@ -844,74 +845,42 @@ fn decide_confirmation(decision_code: i32, expected_calls: usize) {
         )]),
         ModelReply::text("finished"),
     ]);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let worker = temp.path().join("mako-worker");
-        let response = json!({
-            "protocol_version": 1,
-            "worker_version": env!("CARGO_PKG_VERSION"),
-            "outcome": {
-                "status": "ok",
-                "content_base64": "Y29uZmlybWVk",
-                "kind": "generic",
-                "is_error": false,
-                "summary": "confirmed",
-                "metadata": null
-            }
-        });
-        std::fs::write(
-            &worker,
-            format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{}'\n", response),
-        )
+    let config = EngineConfig::new(temp.path().join("task"));
+    let engine = Box::into_raw(Box::new(MakoEngine {
+        engine: Engine::new(config, model, tools).unwrap(),
+        rt: runtime(),
+        image_support: false,
+        _connections: Vec::new(),
+    }));
+    let mut run = ptr::null_mut();
+    assert_eq!(
+        mako_submit(engine, b"confirm".as_ptr(), 7, &mut run),
+        MAKO_OK
+    );
+    let event = wait_for_event(run, "need_confirm");
+    let call_id = event["event"]["call_id"].as_str().unwrap();
+    assert_eq!(
+        mako_decide(run, call_id.as_ptr(), call_id.len(), 99),
+        MAKO_ERR_INVALID_ARG
+    );
+    assert_eq!(
+        mako_decide(run, call_id.as_ptr(), call_id.len(), decision_code),
+        MAKO_OK
+    );
+    let events = drain_until_closed(run);
+    assert_eq!(event_type(events.last().unwrap()), "done");
+    let result = events
+        .iter()
+        .find(|event| event_type(event) == "action_result")
         .unwrap();
-        let mut permissions = std::fs::metadata(&worker).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&worker, permissions).unwrap();
-        let mut config = EngineConfig::new(temp.path().join("task"));
-        config.worker_path = Some(worker);
-        config.profile.host_sandbox = crate::HostSandbox::Delegated;
-        let engine = Box::into_raw(Box::new(MakoEngine {
-            engine: Engine::new(config, model, tools).unwrap(),
-            rt: runtime(),
-            image_support: false,
-            _connections: Vec::new(),
-        }));
-        let mut run = ptr::null_mut();
-        assert_eq!(
-            mako_submit(engine, b"confirm".as_ptr(), 7, &mut run),
-            MAKO_OK
-        );
-        let event = wait_for_event(run, "need_confirm");
-        let call_id = event["event"]["call_id"].as_str().unwrap();
-        assert_eq!(
-            mako_decide(run, call_id.as_ptr(), call_id.len(), 99),
-            MAKO_ERR_INVALID_ARG
-        );
-        assert_eq!(
-            mako_decide(run, call_id.as_ptr(), call_id.len(), decision_code),
-            MAKO_OK
-        );
-        let events = drain_until_closed(run);
-        assert_eq!(event_type(events.last().unwrap()), "done");
-        let result = events
-            .iter()
-            .find(|event| event_type(event) == "action_result")
-            .unwrap();
-        assert_eq!(
-            result["event"]["is_error"].as_bool().unwrap(),
-            decision_code == MAKO_DECISION_REJECT,
-            "unexpected action result: {result}; all events: {events:?}"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        mako_run_destroy(run);
-        mako_engine_destroy(engine);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (decision_code, expected_calls, temp, calls);
-        panic!("confirmation test requires a Unix worker fixture");
-    }
+    assert_eq!(
+        result["event"]["is_error"].as_bool().unwrap(),
+        decision_code == MAKO_DECISION_REJECT,
+        "unexpected action result: {result}; all events: {events:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+    mako_run_destroy(run);
+    mako_engine_destroy(engine);
 }
 
 #[test]
@@ -1010,7 +979,8 @@ fn export_and_load_round_trip_through_the_c_abi() {
     let config = json!({
         "taskdir": target.to_string_lossy(),
         "base_url": "http://127.0.0.1:1/v1",
-        "model": "fake"
+        "model": "fake",
+        "builtin_tools": false
     })
     .to_string();
     let mut loaded = ptr::null_mut();
@@ -1052,7 +1022,8 @@ fn resume_image_task(taskdir: &std::path::Path, image_support: bool) -> String {
         "taskdir": taskdir.to_string_lossy(),
         "base_url": "http://127.0.0.1:1/v1",
         "model": "fake",
-        "image_support": image_support
+        "image_support": image_support,
+        "builtin_tools": false
     })
     .to_string();
     let mut engine = ptr::null_mut();
@@ -1088,7 +1059,8 @@ fn image_taskmemo_loads_and_resumes_when_image_support_is_enabled() {
         "taskdir": temp.path().join("loaded-image").to_string_lossy(),
         "base_url": "http://127.0.0.1:1/v1",
         "model": "fake",
-        "image_support": false
+        "image_support": false,
+        "builtin_tools": false
     })
     .to_string();
     let mut loaded = ptr::null_mut();
@@ -1113,12 +1085,11 @@ fn image_taskmemo_loads_and_resumes_when_image_support_is_enabled() {
 }
 
 #[test]
-fn config_exposes_only_the_documented_engine_and_model_fields() {
+fn config_accepts_only_generic_engine_model_and_policy_fields() {
     set_test_api_key();
     let temp = TempDir::new().unwrap();
     let config = json!({
         "taskdir": temp.path().join("task").to_string_lossy(),
-        "workspace_root": temp.path().join("workspace").to_string_lossy(),
         "system_prompt": "system",
         "system_prompt_append": ["append"],
         "disable_system_prompt": false,
@@ -1132,14 +1103,7 @@ fn config_exposes_only_the_documented_engine_and_model_fields() {
         "image_support": true,
         "approval_mode": "full-access",
         "allowed_tools": ["read_file", "write_file"],
-        "read_paths": [temp.path().join("workspace").to_string_lossy()],
-        "write_paths": [temp.path().join("workspace").to_string_lossy()],
-        "cred_denylist": [],
-        "shell_allow_network": true,
-        "http_allow_ips": ["127.0.0.1/32"],
-        "escape_hatch_tools": ["shell"],
-        "worker_path": temp.path().join("mako-worker").to_string_lossy(),
-        "host_sandbox": "delegated"
+        "builtin_tools": false
     });
     let raw = config.to_string();
     let mut engine = ptr::null_mut();
@@ -1150,6 +1114,41 @@ fn config_exposes_only_the_documented_engine_and_model_fields() {
     assert_eq!(mako_task_status(engine), MAKO_STATUS_IDLE);
     assert!(!raw.contains("api_key"));
     mako_engine_destroy(engine);
+}
+
+#[test]
+fn pure_core_rejects_builtin_tools_and_every_legacy_system_field() {
+    let omitted = json!({"taskdir": "/tmp/mako-task"}).to_string();
+    let err = parse_config(&omitted).unwrap_err();
+    let debug = format!("{err:?}");
+    assert!(debug.contains("code: -2"));
+    assert!(debug.contains("builtin_tools=true"));
+
+    let explicit = json!({"taskdir": "/tmp/mako-task", "builtin_tools": true}).to_string();
+    assert!(format!("{:?}", parse_config(&explicit).unwrap_err()).contains("builtin_tools=true"));
+
+    let fields = [
+        ("workspace_root", json!("/tmp/workspace")),
+        ("read_paths", json!(["/tmp/workspace"])),
+        ("write_paths", json!(["/tmp/workspace"])),
+        ("cred_denylist", json!([])),
+        ("shell_allow_network", json!(false)),
+        ("http_allow_ips", json!([])),
+        ("escape_hatch_tools", json!([])),
+        ("worker_path", json!("/tmp/mako-worker")),
+        ("host_sandbox", json!("full_responsibility")),
+    ];
+    for (field, value) in fields {
+        let mut config = serde_json::Map::new();
+        config.insert("taskdir".into(), json!("/tmp/mako-task"));
+        config.insert("builtin_tools".into(), json!(false));
+        config.insert(field.into(), value);
+        let err = parse_config(&Value::Object(config).to_string()).unwrap_err();
+        let debug = format!("{err:?}");
+        assert!(debug.contains("code: -2"));
+        assert!(debug.contains(field), "{field}: {debug}");
+        assert!(debug.contains("legacy system-tools"));
+    }
 }
 
 fn read_queue_snapshot(engine: *mut MakoEngine) -> Value {
@@ -1656,7 +1655,7 @@ fn config_json_assembles_mcp_and_skill_without_secrets() {
 
     let config_json = json!({
         "taskdir": taskdir.to_string_lossy(),
-        "workspace_root": workspace.to_string_lossy(),
+        "builtin_tools": false,
         "mcp_servers": [{
             "name": "demo",
             "command": "fake-server",
@@ -1698,7 +1697,7 @@ fn config_json_rejects_a_missing_mcp_env_variable() {
     std::env::remove_var("MAKO_TEST_MCP_MISSING_TOKEN");
     let config_json = json!({
         "taskdir": dir.path().join("task").to_string_lossy(),
-        "workspace_root": dir.path().join("workspace").to_string_lossy(),
+        "builtin_tools": false,
         "mcp_servers": [{
             "name": "demo",
             "command": "fake-server",
@@ -1725,7 +1724,6 @@ fn builtin_tools_false_builds_without_worker_or_platform_tools() {
     let dir = tempfile::tempdir().unwrap();
     let config_json = json!({
         "taskdir": dir.path().join("task").to_string_lossy(),
-        "workspace_root": dir.path().join("workspace").to_string_lossy(),
         "builtin_tools": false
     })
     .to_string();

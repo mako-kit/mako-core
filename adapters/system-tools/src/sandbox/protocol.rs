@@ -13,8 +13,8 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::taskmemo::detailbook::DetailKind;
-use crate::tools::{HostSandbox, ToolError, ToolOutput};
+use crate::HostSandbox;
+use mako_core::{DetailKind, ErrorReason, ToolError, ToolOutput};
 
 pub const WORKER_PROTOCOL_VERSION: u32 = 1;
 pub const WORKER_PATH_ENV: &str = "MAKO_WORKER_PATH";
@@ -130,7 +130,7 @@ impl WorkerResponse {
                     content,
                     kind,
                     is_error,
-                    error_reason: is_error.then_some(crate::event::ErrorReason::ToolFailed),
+                    error_reason: is_error.then_some(ErrorReason::ToolFailed),
                     summary,
                     metadata,
                 })

@@ -82,7 +82,6 @@ enum MakoDecisionCode {
  * config_json is UTF-8 JSON:
  * {
  *   "taskdir": "/absolute/or/host/path",          // required
- *   "workspace_root": "/path",                    // optional
  *   "system_prompt": "text",                      // optional; empty -> core default
  *   "system_prompt_append": ["text"],             // optional; appended after base
  *   "disable_system_prompt": false,               // optional; true omits system message
@@ -97,29 +96,27 @@ enum MakoDecisionCode {
  *                                                 // resuming a journaled task
  *                                                 // whose history contains images
  *   "approval_mode": "on-request",                // read-only | on-request | full-access
- *   "allowed_tools": ["read_file"],                // optional; empty means all
- *   "read_paths": ["/workspace"],                  // optional; defaults to workspace + system reads
- *   "write_paths": ["/workspace"],                 // optional; defaults to workspace
- *   "cred_denylist": ["/home/me/.ssh"],            // optional credential paths
- *                                                 // default includes ~/.mako/auth.json
- *                                                 // and ~/.mako/mako.config.json
- *   "shell_allow_network": false,                  // optional; default false
- *   "http_allow_ips": ["203.0.113.0/24"],           // optional IP/CIDR allowlist
- *   "escape_hatch_tools": ["shell"],               // optional; always asks, skips OS sandbox
- *   "worker_path": "/path/to/mako-worker",         // optional; default searches host dir
- *   "host_sandbox": "none",                        // none | delegated | full_responsibility
+ *   "allowed_tools": ["mako__project__check"],      // optional; empty means all
  *   "mcp_servers": [{                              // optional external MCP servers
  *     "name": "git",
  *     "command": "npx",
  *     "args": ["-y", "@modelcontextprotocol/server-git"],
  *     "env": ["GITHUB_TOKEN"],                     // variable NAMES only; values
  *                                                  // are read from the host env
- *     "effect": "network",                         // optional; default network
+ *     "effect": "side_effect",                     // read_only | side_effect
  *     "timeout_ms": 30000                          // optional, > 0
  *   }],
  *   "skill_dir": "/path/to/skill",                 // optional; dir with skill.json
- *   "builtin_tools": true                          // optional; old default true
+ *   "builtin_tools": false                         // required for pure core
  * }
+ *
+ * For migration safety, an omitted builtin_tools field still decodes as true,
+ * and true is rejected with MAKO_ERR_INVALID_ARG. The following legacy
+ * system-tools fields are also rejected when present rather than ignored:
+ * workspace_root, read_paths, write_paths, cred_denylist,
+ * shell_allow_network, http_allow_ips, escape_hatch_tools, worker_path, and
+ * host_sandbox. Register host capabilities through mako_register_host_tools(),
+ * or use the Rust mako-system-tools adapter outside this C ABI.
  *
  * MCP servers run as host-declared external processes, not confined workers.
  * Their env is the complete extra environment; secret values MUST come from

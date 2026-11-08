@@ -1,10 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mako_core::tools::sandbox::{
-    platform_sandbox, policy_from_profile, ConfinedAction, WorkerKind,
-};
-use mako_core::{default_profile, HostSandbox, Profile, ToolError};
+use mako_core::ToolError;
+use mako_system_tools::sandbox::{platform_sandbox, ConfinedAction, SandboxPolicy, WorkerKind};
+use mako_system_tools::{HostSandbox, SystemToolsConfig};
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -16,7 +15,6 @@ fn action(worker: &Path, workspace: &Path, tool: &str, args: serde_json::Value) 
         max_output_bytes: 1024 * 1024,
         timeout: Duration::from_secs(10),
         worker_path: Some(worker.to_path_buf()),
-        skip_os_sandbox: false,
     }
 }
 
@@ -29,9 +27,9 @@ async fn missing_worker_fails_closed() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let mut profile = default_profile(&workspace);
+    let mut profile = SystemToolsConfig::new(&workspace);
     profile.host_sandbox = HostSandbox::Delegated;
-    let policy = policy_from_profile(&profile);
+    let policy = SandboxPolicy::from(&profile);
     let missing = dir.path().join("missing-worker");
     let err = platform_sandbox()
         .run_confined(
@@ -46,7 +44,7 @@ async fn missing_worker_fails_closed() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, ToolError::WorkerUnavailable { .. }));
+    assert!(matches!(err, ToolError::Unavailable { .. }));
     assert!(err.to_string().contains("does not exist"));
 }
 
@@ -68,9 +66,9 @@ async fn worker_version_mismatch_fails_closed() {
     permissions.set_mode(0o755);
     std::fs::set_permissions(&worker, permissions).unwrap();
 
-    let mut profile = default_profile(&workspace);
+    let mut profile = SystemToolsConfig::new(&workspace);
     profile.host_sandbox = HostSandbox::Delegated;
-    let policy = policy_from_profile(&profile);
+    let policy = SandboxPolicy::from(&profile);
     let err = platform_sandbox()
         .run_confined(
             WorkerKind::File,
@@ -93,9 +91,9 @@ async fn worker_env_and_ipc_fds_are_isolated() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let mut profile = default_profile(&workspace);
+    let mut profile = SystemToolsConfig::new(&workspace);
     profile.host_sandbox = HostSandbox::Delegated;
-    let policy = policy_from_profile(&profile);
+    let policy = SandboxPolicy::from(&profile);
     let marker = "MAKO_TEST_HOST_SECRET";
     std::env::set_var(marker, "must-not-leak");
     let output = platform_sandbox()
@@ -132,9 +130,9 @@ async fn worker_timeout_kills_the_whole_process_group() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let mut profile = default_profile(&workspace);
+    let mut profile = SystemToolsConfig::new(&workspace);
     profile.host_sandbox = HostSandbox::Delegated;
-    let policy = policy_from_profile(&profile);
+    let policy = SandboxPolicy::from(&profile);
     let worker = worker();
     let workspace_for_task = workspace.clone();
     let task = tokio::spawn(async move {
@@ -179,8 +177,8 @@ async fn seatbelt_allows_workspace_write_and_denies_parent_escape() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let profile: Profile = default_profile(&workspace);
-    let policy = policy_from_profile(&profile);
+    let profile = SystemToolsConfig::new(&workspace);
+    let policy = SandboxPolicy::from(&profile);
 
     let inside = platform_sandbox()
         .run_confined(
