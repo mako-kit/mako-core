@@ -1197,7 +1197,10 @@ async fn inline_image_is_stored_and_resolved_to_a_data_url() {
     ));
     drop(seen);
 
-    let entries = FsTaskLine::new(dir.path()).unwrap().replay().unwrap();
+    let entries = FsTaskLine::open_read_only(dir.path())
+        .unwrap()
+        .replay()
+        .unwrap();
     let images = entries
         .iter()
         .find_map(|entry| match &entry.event {

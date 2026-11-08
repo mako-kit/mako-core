@@ -4,6 +4,8 @@ use std::ptr;
 use std::slice;
 
 use crate::engine::EngineError;
+use crate::taskmemo::envelope::EnvelopeError;
+use crate::taskmemo::taskline::TaskLineError;
 
 pub const MAKO_OK: i32 = 0;
 pub const MAKO_ERR_NULL_HANDLE: i32 = -1;
@@ -68,6 +70,15 @@ impl CabiError {
     pub(crate) fn from_engine(err: EngineError) -> Self {
         let message = err.to_string();
         match err {
+            EngineError::TaskLine(TaskLineError::TaskBusy { .. })
+            | EngineError::Envelope(EnvelopeError::TaskLine(TaskLineError::TaskBusy { .. }))
+            | EngineError::RunAlreadyActive(_)
+            | EngineError::UnfinishedRun(_)
+            | EngineError::TaskAlreadyStarted
+            | EngineError::NotResumable(_)
+            | EngineError::NoRun
+            | EngineError::RunClosed
+            | EngineError::HostToolsState(_) => Self::state(message),
             EngineError::InvalidGoal
             | EngineError::Config(_)
             | EngineError::RunOptions(_)
@@ -75,13 +86,6 @@ impl CabiError {
             | EngineError::Image(_)
             | EngineError::Load(_)
             | EngineError::HostToolsInvalid(_) => Self::invalid(message),
-            EngineError::RunAlreadyActive(_)
-            | EngineError::UnfinishedRun(_)
-            | EngineError::TaskAlreadyStarted
-            | EngineError::NotResumable(_)
-            | EngineError::NoRun
-            | EngineError::RunClosed
-            | EngineError::HostToolsState(_) => Self::state(message),
             EngineError::TaskLine(_) | EngineError::Detail(_) | EngineError::Io { .. } => {
                 Self::internal(message)
             }

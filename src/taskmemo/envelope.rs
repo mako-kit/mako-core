@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::taskmemo::detailbook::{DetailBook, DetailError, DetailRef, FsDetailBook};
-use crate::taskmemo::taskline::{FsTaskLine, Journaled, TaskEvent, TaskLine, TaskLineError};
+use crate::taskmemo::taskline::{
+    FsTaskLine, Journaled, TaskDirLease, TaskEvent, TaskLine, TaskLineError, TASKDIR_LOCK_FILE,
+};
 use crate::taskmemo::types::ImageSource;
 
 pub const SCHEMA_VERSION: u32 = 2;
@@ -244,6 +246,7 @@ pub fn load_taskmemo(
     }
 
     let taskdir = taskdir.into();
+    let lease = TaskDirLease::try_acquire(&taskdir)?;
     ensure_empty_dir(&taskdir)?;
 
     // Details first: a journal entry must never point at a missing blob.
@@ -258,7 +261,7 @@ pub fn load_taskmemo(
         }
     }
 
-    let mut taskline = FsTaskLine::new(&taskdir)?;
+    let mut taskline = FsTaskLine::new_with_lease(&taskdir, lease)?;
     for (index, entry) in payload.taskline.iter().enumerate() {
         let seq = taskline.append(entry.event.clone())?;
         if seq != entry.seq {
@@ -333,9 +336,11 @@ fn collect_blobs(blobs: &[BlobEntry]) -> Result<HashMap<String, &BlobEntry>, Env
 
 fn ensure_empty_dir(dir: &Path) -> Result<(), EnvelopeError> {
     if dir.exists() {
-        let mut entries = fs::read_dir(dir).map_err(|e| io_error(dir, e))?;
-        if entries.next().is_some() {
-            return Err(EnvelopeError::TaskDirNotEmpty(dir.to_path_buf()));
+        for entry in fs::read_dir(dir).map_err(|e| io_error(dir, e))? {
+            let entry = entry.map_err(|e| io_error(dir, e))?;
+            if entry.file_name() != TASKDIR_LOCK_FILE {
+                return Err(EnvelopeError::TaskDirNotEmpty(dir.to_path_buf()));
+            }
         }
     } else {
         fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;

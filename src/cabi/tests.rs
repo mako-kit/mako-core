@@ -782,7 +782,21 @@ fn create_returns_null_on_failure_and_creates_an_idle_engine() {
     );
     assert!(!engine.is_null());
     assert_eq!(mako_task_status(engine), MAKO_STATUS_IDLE);
+
+    let mut contender = ptr::null_mut();
+    assert_eq!(
+        mako_engine_create(config.as_ptr(), config.len(), &mut contender),
+        MAKO_ERR_STATE_MISUSE
+    );
+    assert!(contender.is_null());
+    assert!(read_last_error().contains("task_busy"));
+
     mako_engine_destroy(engine);
+    assert_eq!(
+        mako_engine_create(config.as_ptr(), config.len(), &mut contender),
+        MAKO_OK
+    );
+    mako_engine_destroy(contender);
 }
 
 #[test]
@@ -1788,7 +1802,10 @@ fn run_options_cabi_supports_images_adjacent_runs_and_preflight_rejection() {
     assert_eq!(bodies[1]["model"], "run-model-b");
     assert_eq!(bodies[1]["reasoning_effort"], "high");
 
-    let entries = FsTaskLine::new(&taskdir).unwrap().replay().unwrap();
+    let entries = FsTaskLine::open_read_only(&taskdir)
+        .unwrap()
+        .replay()
+        .unwrap();
     let options: Vec<_> = entries
         .iter()
         .filter_map(|entry| match &entry.event {
@@ -1890,7 +1907,10 @@ fn submit_input_stores_inline_and_host_path_images_as_blobs() {
     assert_eq!(events.last().unwrap()["event"]["answer"], "saw images");
     mako_run_destroy(run);
 
-    let entries = FsTaskLine::new(&taskdir).unwrap().replay().unwrap();
+    let entries = FsTaskLine::open_read_only(&taskdir)
+        .unwrap()
+        .replay()
+        .unwrap();
     let images = entries
         .iter()
         .find_map(|entry| match &entry.event {
@@ -2061,7 +2081,10 @@ fn continue_task_input_reuses_the_same_taskmemo() {
     assert_eq!(events.last().unwrap()["event"]["answer"], "second");
     mako_run_destroy(run);
 
-    let entries = FsTaskLine::new(&taskdir).unwrap().replay().unwrap();
+    let entries = FsTaskLine::open_read_only(&taskdir)
+        .unwrap()
+        .replay()
+        .unwrap();
     let runs: Vec<_> = entries
         .iter()
         .filter_map(|entry| match &entry.event {

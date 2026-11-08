@@ -251,7 +251,7 @@ async fn next_event(stream: &mut EventStream) -> Event {
 }
 
 fn journal(root: &Path) -> Vec<Journaled> {
-    FsTaskLine::new(root.join("task"))
+    FsTaskLine::open_read_only(root.join("task"))
         .unwrap()
         .replay()
         .unwrap()
@@ -358,15 +358,19 @@ async fn queue_is_fifo_cancellable_core_owned_and_volatile() {
         vec!["second"]
     );
 
-    // A queued item is not a fact: another engine opened on the same task
-    // directory does not see it.
+    // A queued item is not a fact, but a second writer cannot inspect the
+    // task while this engine owns the task-directory lease.
     let later = engine.enqueue("later").unwrap();
-    let reopened = open_engine(
-        temp.path(),
-        ScriptModel::new(Vec::new()),
-        ToolRegistry::new(),
-    );
-    assert!(reopened.queued().is_empty());
+    assert!(matches!(
+        Engine::new(
+            EngineConfig::new(temp.path().join("task")),
+            ScriptModel::new(Vec::new()),
+            ToolRegistry::new(),
+        ),
+        Err(EngineError::TaskLine(
+            mako_core::TaskLineError::TaskBusy { .. }
+        ))
+    ));
     assert!(engine.cancel_queued(later));
 
     release.send(()).unwrap();

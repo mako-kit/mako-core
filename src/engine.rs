@@ -25,7 +25,8 @@ use crate::model::{
 use crate::taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 use crate::taskmemo::envelope::{export_taskmemo, load_taskmemo, Envelope, EnvelopeError};
 use crate::taskmemo::taskline::{
-    FsTaskLine, Journaled, TaskEvent, TaskLine, TaskLineError, TaskLineWarning, TaskView,
+    FsTaskLine, Journaled, TaskDirLease, TaskEvent, TaskLine, TaskLineError, TaskLineWarning,
+    TaskView,
 };
 use crate::taskmemo::{ImageError, LoadError, TaskInput};
 use crate::tools::{
@@ -204,6 +205,9 @@ struct EngineInner {
     tools: Mutex<ToolState>,
     host_tools: Arc<HostToolBroker>,
     taskline: Arc<Mutex<FsTaskLine>>,
+    // Kept directly on EngineInner so detached run handles/tasks retain the
+    // writer lease even after every public Engine handle is dropped.
+    _taskdir_lease: Arc<TaskDirLease>,
     detailbook: Arc<Mutex<FsDetailBook>>,
     active_run: Mutex<Option<String>>,
     /// Per-task input queue (in-memory, volatile — see `InputQueue`). Shared
@@ -239,6 +243,7 @@ impl EngineInner {
         input: TaskInput,
         run_options: ResolvedRunOptions,
     ) -> Result<u64, EngineError> {
+        self.ensure_healthy()?;
         if input.goal.trim().is_empty() {
             return Err(EngineError::InvalidGoal);
         }
@@ -357,6 +362,7 @@ impl RunHandle {
     /// journal sequence, not the host event sequence.
     pub async fn export(&self, upto_seq: Option<u64>) -> Result<Envelope, EngineError> {
         let taskline = lock(&self.inner.taskline);
+        taskline.ensure_healthy()?;
         let detailbook = lock(&self.inner.detailbook);
         export_taskmemo(&taskline, &detailbook, upto_seq).map_err(EngineError::from)
     }
@@ -456,6 +462,7 @@ impl Engine {
     ) -> Self {
         let (auto_run_tx, auto_run_rx) = mpsc::unbounded_channel();
         let host_tools = Arc::new(HostToolBroker::default());
+        let taskdir_lease = taskline.lease();
         Self {
             inner: Arc::new(EngineInner {
                 config,
@@ -468,6 +475,7 @@ impl Engine {
                 }),
                 host_tools,
                 taskline: Arc::new(Mutex::new(taskline)),
+                _taskdir_lease: taskdir_lease,
                 detailbook: Arc::new(Mutex::new(detailbook)),
                 active_run: Mutex::new(None),
                 queue: Arc::new(Mutex::new(InputQueue::default())),
@@ -496,6 +504,7 @@ impl Engine {
 
     pub async fn export(&self, upto_seq: Option<u64>) -> Result<Envelope, EngineError> {
         let taskline = lock(&self.inner.taskline);
+        taskline.ensure_healthy()?;
         let detailbook = lock(&self.inner.detailbook);
         export_taskmemo(&taskline, &detailbook, upto_seq).map_err(EngineError::from)
     }
@@ -633,6 +642,7 @@ impl Engine {
         if input.goal.trim().is_empty() {
             return Err(EngineError::InvalidGoal);
         }
+        self.inner.ensure_healthy()?;
 
         let mut active = lock(&self.inner.active_run);
         if let Some(run_id) = active.as_ref() {
@@ -693,6 +703,7 @@ impl Engine {
     /// Continue the unfinished run found in the task journal. Recovery is
     /// driven by the last journal event; see design §3.1.
     pub async fn resume(&self) -> Result<(RunHandle, EventStream), EngineError> {
+        self.inner.ensure_healthy()?;
         let mut active = lock(&self.inner.active_run);
         if let Some(run_id) = active.as_ref() {
             return Err(EngineError::RunAlreadyActive(run_id.clone()));
@@ -1197,10 +1208,12 @@ async fn run_task(
     // exited but before the control channel closes — has no next step to join.
     // Downgrade each into a queue item so it is neither lost nor erroring.
     inbox.drain_remaining_steers(&inner.queue, &run_options);
-    finalize(inner.clone(), run_id, status, emitter, outcome).await;
+    let terminal_persisted = finalize(inner.clone(), run_id, status, emitter, outcome).await;
     // The run has reached a terminal state and released the active slot.
     // Drain the next queued input, if any, as a follow-up run (v6 design §2).
-    let _ = drain_queue(&inner);
+    if terminal_persisted {
+        let _ = drain_queue(&inner);
+    }
 }
 
 /// After a run finishes, start the next queued input (if any) via continue_task
@@ -1209,6 +1222,7 @@ async fn run_task(
 /// drains when this follow-up run itself finishes, preserving FIFO order with
 /// one active run at a time.
 fn drain_queue(inner: &Arc<EngineInner>) -> Result<(), EngineError> {
+    inner.ensure_healthy()?;
     let (id, input, run_options) = {
         let mut queue = lock(&inner.queue);
         match queue.pop_front() {
@@ -1414,6 +1428,7 @@ async fn run_loop(
         }
 
         let tool_specs = inner.tool_specs();
+        inner.ensure_healthy()?;
         let reply = match advance(inner, inbox, emitter, &messages, &tool_specs, run_options).await
         {
             ChatOutcome::Reply(reply) => reply,
@@ -1545,6 +1560,7 @@ async fn execute_batch(
     approved_tools: &mut HashSet<String>,
 ) -> Result<BatchOutcome, EngineError> {
     for call in &batch.pending {
+        inner.ensure_healthy()?;
         if inbox.take_cancelled() {
             return Ok(BatchOutcome::Cancelled);
         }
@@ -2065,6 +2081,10 @@ fn open_turn_id(entries: &[Journaled]) -> Option<u32> {
 }
 
 impl EngineInner {
+    fn ensure_healthy(&self) -> Result<(), EngineError> {
+        Ok(lock(&self.taskline).ensure_healthy()?)
+    }
+
     fn ensure_host_tools_registerable(&self) -> Result<(), EngineError> {
         ensure_host_tools_registerable(&lock(&self.tools))
     }
@@ -2172,12 +2192,13 @@ async fn finalize(
     status: Arc<Mutex<RunStatus>>,
     mut emitter: EventEmitter,
     outcome: LoopOutcome,
-) {
+) -> bool {
     // Lock order is always active_run -> taskline. This avoids a deadlock with
     // submit(), which holds the active slot while appending RunStarted.
     let mut active = lock(&inner.active_run);
-    let mut terminal_status;
+    let terminal_status;
     let host_event: Option<Event>;
+    let persistence: Result<(), EngineError>;
 
     match outcome {
         LoopOutcome::Done {
@@ -2190,7 +2211,7 @@ async fn finalize(
                 answer: answer.clone(),
                 turns,
             });
-            let result = (|| -> Result<(), EngineError> {
+            persistence = (|| -> Result<(), EngineError> {
                 if !final_recorded {
                     inner.append(TaskEvent::FinalAnswer { text: answer })?;
                 }
@@ -2200,20 +2221,6 @@ async fn finalize(
                 })?;
                 Ok(())
             })();
-            if let Err(err) = result {
-                terminal_status = RunStatus::Failed;
-                let message = format!("failed to finalize run: {err}");
-                *lock(&status) = terminal_status;
-                clear_active(&mut active, &run_id);
-                drop(active);
-                emitter.emit(Event::Error {
-                    message,
-                    reason: ErrorReason::Internal,
-                    retryable: false,
-                    http_status: None,
-                });
-                return;
-            }
         }
         LoopOutcome::Cancelled { reason } => {
             terminal_status = RunStatus::Cancelled;
@@ -2223,10 +2230,12 @@ async fn finalize(
                 retryable: false,
                 http_status: None,
             });
-            let _ = close_terminal_pending_calls(&inner);
-            let _ = inner.append(TaskEvent::RunFinished {
-                status: RunStatus::Cancelled,
-                reason,
+            persistence = close_terminal_pending_calls(&inner).and_then(|()| {
+                inner.append(TaskEvent::RunFinished {
+                    status: RunStatus::Cancelled,
+                    reason,
+                })?;
+                Ok(())
             });
         }
         LoopOutcome::BudgetExceeded { reason } => {
@@ -2237,10 +2246,12 @@ async fn finalize(
                 retryable: false,
                 http_status: None,
             });
-            let _ = close_terminal_pending_calls(&inner);
-            let _ = inner.append(TaskEvent::RunFinished {
-                status: RunStatus::BudgetExceeded,
-                reason: Some(reason),
+            persistence = close_terminal_pending_calls(&inner).and_then(|()| {
+                inner.append(TaskEvent::RunFinished {
+                    status: RunStatus::BudgetExceeded,
+                    reason: Some(reason),
+                })?;
+                Ok(())
             });
         }
         LoopOutcome::Interrupted { reason } => {
@@ -2256,10 +2267,12 @@ async fn finalize(
                 retryable: error_reason.retryable(),
                 http_status: None,
             });
-            let _ = close_terminal_pending_calls(&inner);
-            let _ = inner.append(TaskEvent::RunFinished {
-                status: RunStatus::Interrupted,
-                reason: Some(reason),
+            persistence = close_terminal_pending_calls(&inner).and_then(|()| {
+                inner.append(TaskEvent::RunFinished {
+                    status: RunStatus::Interrupted,
+                    reason: Some(reason),
+                })?;
+                Ok(())
             });
         }
         LoopOutcome::Failed(Failure {
@@ -2275,16 +2288,32 @@ async fn finalize(
                 retryable,
                 http_status,
             });
-            let _ = close_terminal_pending_calls(&inner);
-            let _ = inner.append(TaskEvent::RunFinished {
-                status: RunStatus::Failed,
-                reason: Some(message),
+            persistence = close_terminal_pending_calls(&inner).and_then(|()| {
+                inner.append(TaskEvent::RunFinished {
+                    status: RunStatus::Failed,
+                    reason: Some(message),
+                })?;
+                Ok(())
             });
         }
         LoopOutcome::AlreadyTerminal(existing) => {
             terminal_status = existing;
             host_event = None;
+            persistence = inner.ensure_healthy();
         }
+    }
+
+    if let Err(err) = persistence {
+        *lock(&status) = RunStatus::Failed;
+        clear_active(&mut active, &run_id);
+        drop(active);
+        emitter.emit(Event::Error {
+            message: format!("terminal state persistence_unknown: {err}"),
+            reason: ErrorReason::Internal,
+            retryable: false,
+            http_status: None,
+        });
+        return false;
     }
 
     *lock(&status) = terminal_status;
@@ -2293,6 +2322,7 @@ async fn finalize(
     if let Some(event) = host_event {
         emitter.emit(event);
     }
+    true
 }
 
 fn clear_active(active: &mut MutexGuard<'_, Option<String>>, run_id: &str) {
@@ -2302,6 +2332,7 @@ fn clear_active(active: &mut MutexGuard<'_, Option<String>>, run_id: &str) {
 }
 
 fn close_terminal_pending_calls(inner: &EngineInner) -> Result<(), EngineError> {
+    inner.ensure_healthy()?;
     let entries = inner.replay()?;
     let Some(batch) = latest_batch(&entries) else {
         return Ok(());
@@ -2338,6 +2369,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::taskmemo::taskline::AppendFault;
     use async_trait::async_trait;
     use tempfile::tempdir;
 
@@ -2351,6 +2383,19 @@ mod tests {
             _tools: &[ToolSpec],
         ) -> Result<ModelReply, crate::model::ModelError> {
             Ok(ModelReply::text("done"))
+        }
+    }
+
+    struct PendingModel;
+
+    #[async_trait]
+    impl ModelClient for PendingModel {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+        ) -> Result<ModelReply, crate::model::ModelError> {
+            std::future::pending().await
         }
     }
 
@@ -2498,5 +2543,168 @@ mod tests {
         }
         let envelope = handle.export(None).await.unwrap();
         assert!(envelope.payload.taskline.len() >= 4);
+    }
+
+    #[tokio::test]
+    async fn run_handle_keeps_writer_lease_after_engine_is_dropped() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::new(
+            EngineConfig::new(dir.path()),
+            Arc::new(PendingModel),
+            ToolRegistry::new(),
+        )
+        .unwrap();
+        let (handle, mut events) = engine.submit("wait".into()).await.unwrap();
+        drop(engine);
+
+        assert!(matches!(
+            Engine::new(
+                EngineConfig::new(dir.path()),
+                Arc::new(TextModel),
+                ToolRegistry::new(),
+            ),
+            Err(EngineError::TaskLine(TaskLineError::TaskBusy { .. }))
+        ));
+
+        handle.cancel().await.unwrap();
+        while let Some(envelope) = events.recv().await {
+            if matches!(envelope.event, Event::Error { .. }) {
+                break;
+            }
+        }
+        assert!(matches!(
+            Engine::new(
+                EngineConfig::new(dir.path()),
+                Arc::new(TextModel),
+                ToolRegistry::new(),
+            ),
+            Err(EngineError::TaskLine(TaskLineError::TaskBusy { .. }))
+        ));
+
+        drop(handle);
+        drop(events);
+        tokio::task::yield_now().await;
+        assert!(Engine::new(
+            EngineConfig::new(dir.path()),
+            Arc::new(TextModel),
+            ToolRegistry::new(),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn import_obeys_the_same_task_directory_lease() {
+        let dir = tempdir().unwrap();
+        let _engine = test_engine(dir.path());
+        let envelope = Envelope {
+            schema_version: crate::taskmemo::envelope::SCHEMA_VERSION,
+            payload: crate::taskmemo::envelope::TaskMemoPayload {
+                snapshot_upto_seq: 0,
+                taskline: Vec::new(),
+                manifest: Vec::new(),
+                blobs: Vec::new(),
+            },
+        };
+
+        assert!(matches!(
+            Engine::load(
+                EngineConfig::new(dir.path()),
+                Arc::new(TextModel),
+                ToolRegistry::new(),
+                &envelope,
+            ),
+            Err(EngineError::Envelope(EnvelopeError::TaskLine(
+                TaskLineError::TaskBusy { .. }
+            )))
+        ));
+    }
+
+    #[tokio::test]
+    async fn terminal_append_failure_never_claims_the_intended_outcome() {
+        let outcomes = vec![
+            (
+                "failed",
+                LoopOutcome::Failed(Failure::internal("model failed")),
+            ),
+            ("cancelled", LoopOutcome::Cancelled { reason: None }),
+            (
+                "budget",
+                LoopOutcome::BudgetExceeded {
+                    reason: "max turns".into(),
+                },
+            ),
+            (
+                "interrupted",
+                LoopOutcome::Interrupted {
+                    reason: "host closed".into(),
+                },
+            ),
+        ];
+
+        for (label, outcome) in outcomes {
+            let dir = tempdir().unwrap();
+            let engine = test_engine(dir.path());
+            let run_id = format!("run-{label}");
+            engine
+                .inner
+                .append(TaskEvent::RunStarted {
+                    run_id: run_id.clone(),
+                    goal: "test".into(),
+                    images: Vec::new(),
+                    run_number: 1,
+                    run_options: None,
+                })
+                .unwrap();
+            *lock(&engine.inner.active_run) = Some(run_id.clone());
+            engine.enqueue("must remain queued").unwrap();
+            lock(&engine.inner.taskline).inject_append_fault(AppendFault::Sync);
+
+            let status = Arc::new(Mutex::new(RunStatus::Running));
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let emitter = EventEmitter::new(run_id.clone(), event_tx);
+            assert!(
+                !finalize(
+                    engine.inner.clone(),
+                    run_id,
+                    status.clone(),
+                    emitter,
+                    outcome,
+                )
+                .await
+            );
+
+            assert_eq!(*lock(&status), RunStatus::Failed, "{label}");
+            let terminal = event_rx.try_recv().unwrap();
+            assert!(matches!(
+                terminal.event,
+                Event::Error { ref message, .. } if message.contains("persistence_unknown")
+            ));
+            assert_eq!(engine.queued().len(), 1, "{label}");
+            assert!(matches!(
+                engine.export(None).await,
+                Err(EngineError::TaskLine(
+                    TaskLineError::PersistenceUnknown { .. }
+                ))
+            ));
+            assert!(matches!(
+                engine.enqueue("must be rejected"),
+                Err(EngineError::TaskLine(
+                    TaskLineError::PersistenceUnknown { .. }
+                ))
+            ));
+            assert!(matches!(
+                engine.continue_task("must not advance".into()).await,
+                Err(EngineError::TaskLine(
+                    TaskLineError::PersistenceUnknown { .. }
+                ))
+            ));
+            assert!(matches!(
+                engine.resume().await,
+                Err(EngineError::TaskLine(
+                    TaskLineError::PersistenceUnknown { .. }
+                ))
+            ));
+            assert_eq!(engine.queued().len(), 1, "{label}");
+        }
     }
 }

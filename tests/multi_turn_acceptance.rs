@@ -234,7 +234,10 @@ async fn continue_after_done_appends_run_two_and_replays_one_answer_exactly_once
     let (handle, mut events) = engine.continue_task("second goal".into()).await.unwrap();
     assert_eq!(wait_for_done(&handle, &mut events).await, "second answer");
 
-    let entries = FsTaskLine::new(dir.path()).unwrap().replay().unwrap();
+    let entries = FsTaskLine::open_read_only(dir.path())
+        .unwrap()
+        .replay()
+        .unwrap();
     let run_numbers: Vec<u32> = entries
         .iter()
         .filter_map(|entry| match entry.event {
@@ -383,7 +386,10 @@ async fn terminal_pending_is_synthesized_in_tool_call_order_without_rewriting_th
         ]
     );
 
-    let entries = FsTaskLine::new(dir.path()).unwrap().replay().unwrap();
+    let entries = FsTaskLine::open_read_only(dir.path())
+        .unwrap()
+        .replay()
+        .unwrap();
     let second_start = entries
         .iter()
         .position(|entry| matches!(entry.event, TaskEvent::RunStarted { run_number: 2, .. }))
@@ -646,7 +652,10 @@ async fn continue_preflight_rejects_missing_history_blobs_without_appending_a_ru
         EngineError::Load(LoadError::MissingImageBlob(key)) if key == missing
     ));
 
-    let entries = FsTaskLine::new(dir.path()).unwrap().replay().unwrap();
+    let entries = FsTaskLine::open_read_only(dir.path())
+        .unwrap()
+        .replay()
+        .unwrap();
     assert_eq!(
         entries
             .iter()
@@ -695,7 +704,10 @@ async fn final_answer_without_run_finished_is_continued_not_resumed() {
             .count(),
         1
     );
-    let entries = FsTaskLine::new(dir.path()).unwrap().replay().unwrap();
+    let entries = FsTaskLine::open_read_only(dir.path())
+        .unwrap()
+        .replay()
+        .unwrap();
     assert_eq!(
         entries
             .iter()
@@ -739,7 +751,10 @@ async fn continue_task_input_reuses_inline_image_normalization() {
         ContentBlock::Image(ImageSource::Url(url)) if url == &expected
     ));
 
-    let entries = FsTaskLine::new(dir.path()).unwrap().replay().unwrap();
+    let entries = FsTaskLine::open_read_only(dir.path())
+        .unwrap()
+        .replay()
+        .unwrap();
     let second_start = entries
         .iter()
         .find(|entry| matches!(entry.event, TaskEvent::RunStarted { run_number: 2, .. }))
@@ -856,7 +871,10 @@ async fn finalize_closes_pending_calls_before_writing_a_cancelled_run_finished()
         action.call_id == "write-call" && action.detail.kind == DetailKind::ToolError
     }));
 
-    let entries = FsTaskLine::new(dir.path()).unwrap().replay().unwrap();
+    let entries = FsTaskLine::open_read_only(dir.path())
+        .unwrap()
+        .replay()
+        .unwrap();
     let finished = entries
         .iter()
         .position(|entry| {

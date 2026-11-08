@@ -180,7 +180,10 @@ async fn adjacent_runs_freeze_options_across_stream_retry_and_images() {
         ["stream", "chat", "stream", "chat", "stream", "chat"]
     );
 
-    let entries = FsTaskLine::new(dir.path()).unwrap().replay().unwrap();
+    let entries = FsTaskLine::open_read_only(dir.path())
+        .unwrap()
+        .replay()
+        .unwrap();
     let persisted: Vec<_> = entries
         .iter()
         .filter_map(|entry| match &entry.event {

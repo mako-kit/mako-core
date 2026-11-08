@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -210,6 +211,15 @@ pub struct ReplayReport {
 
 #[derive(Debug, Error)]
 pub enum TaskLineError {
+    #[error("task_busy: task directory already has an active writer: {path:?}")]
+    TaskBusy { path: PathBuf },
+
+    #[error("persistence_unknown: journal durability is unknown at {path:?}: {detail}")]
+    PersistenceUnknown { path: PathBuf, detail: String },
+
+    #[error("taskline is read-only: {path:?}")]
+    ReadOnly { path: PathBuf },
+
     #[error("taskline I/O error at {path:?}: {source}")]
     Io {
         path: PathBuf,
@@ -235,19 +245,67 @@ pub enum TaskLineError {
     },
 }
 
+pub(crate) const TASKDIR_LOCK_FILE: &str = ".mako-task.lock";
+
+/// Exclusive OS-backed lease for all mutations within one task directory.
+/// Closing the file (including process death) releases the lock.
+#[derive(Debug)]
+pub(crate) struct TaskDirLease {
+    taskdir: PathBuf,
+    _file: File,
+}
+
+impl TaskDirLease {
+    pub(crate) fn try_acquire(taskdir: impl Into<PathBuf>) -> Result<Arc<Self>, TaskLineError> {
+        let taskdir = taskdir.into();
+        fs::create_dir_all(&taskdir).map_err(|e| io_error(&taskdir, e))?;
+        let lock_path = taskdir.join(TASKDIR_LOCK_FILE);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| io_error(&lock_path, e))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Arc::new(Self {
+                taskdir,
+                _file: file,
+            })),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(TaskLineError::TaskBusy { path: taskdir })
+            }
+            Err(std::fs::TryLockError::Error(err)) => Err(io_error(&lock_path, err)),
+        }
+    }
+}
+
 /// Filesystem-backed JSONL journal: `<taskdir>/taskline.jsonl`.
 #[derive(Debug)]
 pub struct FsTaskLine {
     path: PathBuf,
-    file: File,
+    file: Option<File>,
+    lease: Option<Arc<TaskDirLease>>,
     next_seq: u64,
     warnings: Vec<TaskLineWarning>,
+    persistence_unknown: Option<String>,
+    #[cfg(test)]
+    append_fault: Option<AppendFault>,
 }
 
 impl FsTaskLine {
     pub fn new(taskdir: impl Into<PathBuf>) -> Result<Self, TaskLineError> {
         let taskdir = taskdir.into();
-        fs::create_dir_all(&taskdir).map_err(|e| io_error(&taskdir, e))?;
+        let lease = TaskDirLease::try_acquire(&taskdir)?;
+        Self::new_with_lease(taskdir, lease)
+    }
+
+    pub(crate) fn new_with_lease(
+        taskdir: impl Into<PathBuf>,
+        lease: Arc<TaskDirLease>,
+    ) -> Result<Self, TaskLineError> {
+        let taskdir = taskdir.into();
+        debug_assert_eq!(lease.taskdir, taskdir);
         let path = taskdir.join("taskline.jsonl");
 
         let mut warnings = Vec::new();
@@ -268,9 +326,12 @@ impl FsTaskLine {
                     .write(true)
                     .open(&path)
                     .map_err(|e| io_error(&path, e))?;
-                file.set_len(report.valid_len)
-                    .map_err(|e| io_error(&path, e))?;
-                file.sync_all().map_err(|e| io_error(&path, e))?;
+                file.set_len(report.valid_len).map_err(|e| {
+                    persistence_unknown(&path, format!("tail repair truncation failed: {e}"))
+                })?;
+                file.sync_all().map_err(|e| {
+                    persistence_unknown(&path, format!("tail repair sync_all failed: {e}"))
+                })?;
             }
         }
 
@@ -282,10 +343,60 @@ impl FsTaskLine {
 
         Ok(Self {
             path,
-            file,
+            file: Some(file),
+            lease: Some(lease),
             next_seq,
             warnings,
+            persistence_unknown: None,
+            #[cfg(test)]
+            append_fault: None,
         })
+    }
+
+    /// Open a non-mutating view of a journal without taking the writer lease.
+    pub fn open_read_only(taskdir: impl Into<PathBuf>) -> Result<Self, TaskLineError> {
+        let path = taskdir.into().join("taskline.jsonl");
+        let report = match fs::read(&path) {
+            Ok(bytes) => parse_journal(&bytes, true)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ReplayReport {
+                entries: Vec::new(),
+                warnings: Vec::new(),
+                valid_len: 0,
+            },
+            Err(err) => return Err(io_error(&path, err)),
+        };
+        let next_seq = report
+            .entries
+            .last()
+            .map(|entry| entry.seq + 1)
+            .unwrap_or(1);
+        Ok(Self {
+            path,
+            file: None,
+            lease: None,
+            next_seq,
+            warnings: report.warnings,
+            persistence_unknown: None,
+            #[cfg(test)]
+            append_fault: None,
+        })
+    }
+
+    pub(crate) fn lease(&self) -> Arc<TaskDirLease> {
+        self.lease
+            .as_ref()
+            .expect("writable taskline must own a task-directory lease")
+            .clone()
+    }
+
+    pub fn ensure_healthy(&self) -> Result<(), TaskLineError> {
+        match &self.persistence_unknown {
+            Some(detail) => Err(TaskLineError::PersistenceUnknown {
+                path: self.path.clone(),
+                detail: detail.clone(),
+            }),
+            None => Ok(()),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -312,18 +423,66 @@ impl FsTaskLine {
             Err(err) => Err(io_error(&self.path, err)),
         }
     }
+
+    fn poison(&mut self, detail: impl Into<String>) -> TaskLineError {
+        let detail = detail.into();
+        self.persistence_unknown = Some(detail.clone());
+        TaskLineError::PersistenceUnknown {
+            path: self.path.clone(),
+            detail,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_append_fault(&mut self, fault: AppendFault) {
+        self.append_fault = Some(fault);
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AppendFault {
+    PartialWrite,
+    Sync,
 }
 
 impl TaskLine for FsTaskLine {
     fn append(&mut self, event: TaskEvent) -> Result<u64, TaskLineError> {
+        self.ensure_healthy()?;
+        if self.file.is_none() {
+            return Err(TaskLineError::ReadOnly {
+                path: self.path.clone(),
+            });
+        }
         let seq = self.next_seq;
         let mut line = serde_json::to_vec(&Journaled { seq, event })?;
         line.push(b'\n');
 
-        self.file
-            .write_all(&line)
-            .map_err(|e| io_error(&self.path, e))?;
-        self.file.sync_all().map_err(|e| io_error(&self.path, e))?;
+        #[cfg(test)]
+        if let Some(fault) = self.append_fault.take() {
+            match fault {
+                AppendFault::PartialWrite => {
+                    let partial_len = (line.len() / 2).max(1);
+                    if let Err(err) = self.file.as_mut().unwrap().write_all(&line[..partial_len]) {
+                        return Err(self.poison(format!("partial write failed: {err}")));
+                    }
+                    return Err(self.poison("injected partial write failure"));
+                }
+                AppendFault::Sync => {
+                    if let Err(err) = self.file.as_mut().unwrap().write_all(&line) {
+                        return Err(self.poison(format!("write failed: {err}")));
+                    }
+                    return Err(self.poison("injected sync_all failure"));
+                }
+            }
+        }
+
+        if let Err(err) = self.file.as_mut().unwrap().write_all(&line) {
+            return Err(self.poison(format!("write failed: {err}")));
+        }
+        if let Err(err) = self.file.as_ref().unwrap().sync_all() {
+            return Err(self.poison(format!("sync_all failed: {err}")));
+        }
 
         self.next_seq += 1;
         Ok(seq)
@@ -406,11 +565,21 @@ fn io_error(path: &Path, source: std::io::Error) -> TaskLineError {
     }
 }
 
+fn persistence_unknown(path: &Path, detail: impl Into<String>) -> TaskLineError {
+    TaskLineError::PersistenceUnknown {
+        path: path.to_path_buf(),
+        detail: detail.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::taskmemo::detailbook::DetailKind;
     use serde_json::json;
+    use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
     fn detail() -> DetailRef {
@@ -464,6 +633,121 @@ mod tests {
         let mut line = FsTaskLine::new(dir.path()).unwrap();
         let seq = line.append(TaskEvent::TurnStarted { turn_id: 2 }).unwrap();
         assert_eq!(seq, 2);
+    }
+
+    #[test]
+    fn partial_write_poisons_writer_and_reopen_repairs_tail() {
+        let dir = tempdir().unwrap();
+        let mut line = FsTaskLine::new(dir.path()).unwrap();
+        line.inject_append_fault(AppendFault::PartialWrite);
+
+        assert!(matches!(
+            line.append(TaskEvent::TurnStarted { turn_id: 1 }),
+            Err(TaskLineError::PersistenceUnknown { .. })
+        ));
+        assert!(matches!(
+            line.append(TaskEvent::TurnStarted { turn_id: 2 }),
+            Err(TaskLineError::PersistenceUnknown { .. })
+        ));
+        drop(line);
+
+        let mut reopened = FsTaskLine::new(dir.path()).unwrap();
+        assert_eq!(reopened.next_seq(), 1);
+        assert!(reopened
+            .warnings()
+            .iter()
+            .any(|warning| matches!(warning, TaskLineWarning::TruncatedTail { .. })));
+        assert_eq!(
+            reopened
+                .append(TaskEvent::TurnStarted { turn_id: 1 })
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn completed_line_with_sync_failure_stays_poisoned_until_reopen() {
+        let dir = tempdir().unwrap();
+        let mut line = FsTaskLine::new(dir.path()).unwrap();
+        line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
+        line.inject_append_fault(AppendFault::Sync);
+
+        assert!(matches!(
+            line.append(TaskEvent::TurnStarted { turn_id: 2 }),
+            Err(TaskLineError::PersistenceUnknown { .. })
+        ));
+        assert_eq!(line.next_seq(), 2);
+        assert!(matches!(
+            line.append(TaskEvent::TurnStarted { turn_id: 3 }),
+            Err(TaskLineError::PersistenceUnknown { .. })
+        ));
+        drop(line);
+
+        let mut reopened = FsTaskLine::new(dir.path()).unwrap();
+        assert_eq!(reopened.replay().unwrap().len(), 2);
+        assert_eq!(
+            reopened
+                .append(TaskEvent::TurnStarted { turn_id: 3 })
+                .unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn writer_lease_blocks_same_process_but_not_read_only_replay() {
+        let dir = tempdir().unwrap();
+        let writer = FsTaskLine::new(dir.path()).unwrap();
+
+        assert!(matches!(
+            FsTaskLine::new(dir.path()),
+            Err(TaskLineError::TaskBusy { .. })
+        ));
+        assert!(FsTaskLine::open_read_only(dir.path())
+            .unwrap()
+            .replay()
+            .is_ok());
+
+        drop(writer);
+        assert!(FsTaskLine::new(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn process_death_releases_cross_process_writer_lease() {
+        let dir = tempdir().unwrap();
+        let ready = dir.path().join("holder-ready");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("taskmemo::taskline::tests::lock_holder_process")
+            .arg("--ignored")
+            .env("MAKO_LOCK_TEST_TASKDIR", dir.path())
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "lock-holder child did not become ready");
+        assert!(matches!(
+            FsTaskLine::new(dir.path()),
+            Err(TaskLineError::TaskBusy { .. })
+        ));
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(FsTaskLine::new(dir.path()).is_ok());
+    }
+
+    #[test]
+    #[ignore]
+    fn lock_holder_process() {
+        let Some(taskdir) = std::env::var_os("MAKO_LOCK_TEST_TASKDIR") else {
+            return;
+        };
+        let taskdir = PathBuf::from(taskdir);
+        let _writer = FsTaskLine::new(&taskdir).unwrap();
+        fs::write(taskdir.join("holder-ready"), b"ready").unwrap();
+        thread::sleep(Duration::from_secs(30));
     }
 
     #[test]
