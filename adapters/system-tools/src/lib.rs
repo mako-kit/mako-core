@@ -96,6 +96,10 @@ impl Tool for SystemTool {
 }
 
 pub fn default_registry(config: &SystemToolsConfig) -> Result<ToolRegistry, ToolError> {
+    std::fs::create_dir_all(&config.workspace_root).map_err(|source| ToolError::Io {
+        path: config.workspace_root.clone(),
+        source,
+    })?;
     config
         .validate()
         .map_err(|message| ToolError::failed("system_tools", message))?;
