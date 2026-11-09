@@ -5,5 +5,6 @@ pub mod detailbook;
 pub mod envelope;
 pub mod taskline;
 pub mod types;
+pub mod usage;
 
 pub use types::{ContentBlock, ImageError, ImageSource, LoadError, TaskInput, ToolCall};

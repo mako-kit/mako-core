@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 use crate::event::{Decision, ErrorReason, Event, EventEnvelope, RunStatus};
 use crate::model::{
-    ContentBlock, DeltaSink, ImageSource, Message, ModelClient, ModelError, ModelReply,
-    ResolvedRunOptions, RunOptions,
+    ContentBlock, DeltaSink, ImageSource, Message, ModelClient, ModelError, ModelReply, ModelUsage,
+    ModelUsageObserver, ResolvedRunOptions, RunOptions,
 };
 use crate::taskmemo::conversation::{
     project_conversation, ConversationPage, MAX_CONVERSATION_PAGE_ITEMS,
@@ -29,8 +29,12 @@ use crate::taskmemo::conversation::{
 use crate::taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 use crate::taskmemo::envelope::{export_taskmemo, load_taskmemo, Envelope, EnvelopeError};
 use crate::taskmemo::taskline::{
-    FsTaskLine, Journaled, PartialDetail, SeqRange, TaskDirLease, TaskEvent, TaskLine,
-    TaskLineError, TaskLineWarning, TaskView,
+    FsTaskLine, Journaled, ModelAttemptState, ModelRequestPurpose, ModelUsageSnapshot,
+    PartialDetail, SeqRange, TaskDirLease, TaskEvent, TaskLine, TaskLineError, TaskLineWarning,
+    TaskView,
+};
+use crate::taskmemo::usage::{
+    latest_usage_snapshots, project_usage, totals_for_run, UsageProjectionError,
 };
 use crate::taskmemo::{ImageError, LoadError, TaskInput};
 use crate::tools::{
@@ -88,6 +92,9 @@ pub enum EngineError {
 
     #[error("envelope error: {0}")]
     Envelope(#[from] EnvelopeError),
+
+    #[error("model usage projection error: {0}")]
+    Usage(#[from] UsageProjectionError),
 
     #[error("engine I/O error at {path:?}: {source}")]
     Io {
@@ -527,7 +534,7 @@ impl Engine {
             )));
         }
         let entries = lock(&self.inner.taskline).replay()?;
-        Ok(project_conversation(&entries, after_cursor, limit))
+        Ok(project_conversation(&entries, after_cursor, limit)?)
     }
 
     pub async fn export(&self, upto_seq: Option<u64>) -> Result<Envelope, EngineError> {
@@ -844,6 +851,14 @@ struct ControlInbox {
     rx_open: bool,
 }
 
+struct ModelCall<'a> {
+    model: &'a dyn ModelClient,
+    messages: &'a [Message],
+    tools: &'a [ToolSpec],
+    options: &'a ResolvedRunOptions,
+    timeout: Duration,
+}
+
 impl ControlInbox {
     fn new(rx: mpsc::UnboundedReceiver<ControlMessage>) -> Self {
         Self {
@@ -965,19 +980,18 @@ impl ControlInbox {
 
     async fn chat(
         &mut self,
-        model: &dyn ModelClient,
-        messages: &[Message],
-        tools: &[ToolSpec],
-        options: &ResolvedRunOptions,
-        timeout: Duration,
+        call: ModelCall<'_>,
+        observer: &mut dyn ModelUsageObserver,
     ) -> ChatOutcome {
         if self.take_cancelled() {
             return ChatOutcome::Cancelled;
         }
 
-        let future = model.chat_with_options(messages, tools, options);
+        let future = call
+            .model
+            .chat_with_usage(call.messages, call.tools, call.options, observer);
         tokio::pin!(future);
-        let mut timer = Box::pin(tokio::time::sleep(timeout));
+        let mut timer = Box::pin(tokio::time::sleep(call.timeout));
         loop {
             let rx_open = self.rx_open;
             tokio::select! {
@@ -1004,20 +1018,23 @@ impl ControlInbox {
     /// failure the caller falls back to non-streaming `chat`.
     async fn chat_stream(
         &mut self,
-        model: &dyn ModelClient,
-        messages: &[Message],
-        tools: &[ToolSpec],
+        call: ModelCall<'_>,
         sink: &mut dyn DeltaSink,
-        options: &ResolvedRunOptions,
-        timeout: Duration,
+        observer: &mut dyn ModelUsageObserver,
     ) -> ChatOutcome {
         if self.take_cancelled() {
             return ChatOutcome::Cancelled;
         }
 
-        let future = model.chat_stream_with_options(messages, tools, sink, options);
+        let future = call.model.chat_stream_with_usage(
+            call.messages,
+            call.tools,
+            sink,
+            call.options,
+            observer,
+        );
         tokio::pin!(future);
-        let mut timer = Box::pin(tokio::time::sleep(timeout));
+        let mut timer = Box::pin(tokio::time::sleep(call.timeout));
         loop {
             let rx_open = self.rx_open;
             tokio::select! {
@@ -1151,7 +1168,12 @@ struct Batch {
     pending: Vec<crate::model::ToolCall>,
 }
 
+#[derive(Clone)]
 struct EventEmitter {
+    inner: Arc<Mutex<EventEmitterInner>>,
+}
+
+struct EventEmitterInner {
     run_id: String,
     seq: u64,
     tx: mpsc::UnboundedSender<EventEnvelope>,
@@ -1159,19 +1181,177 @@ struct EventEmitter {
 
 impl EventEmitter {
     fn new(run_id: String, tx: mpsc::UnboundedSender<EventEnvelope>) -> Self {
-        Self { run_id, seq: 0, tx }
+        Self {
+            inner: Arc::new(Mutex::new(EventEmitterInner { run_id, seq: 0, tx })),
+        }
     }
 
-    fn emit(&mut self, event: Event) {
-        self.seq += 1;
+    fn emit(&self, event: Event) {
+        let mut inner = lock(&self.inner);
+        inner.seq += 1;
         let envelope = EventEnvelope {
-            run_id: self.run_id.clone(),
-            seq: self.seq,
+            run_id: inner.run_id.clone(),
+            seq: inner.seq,
             event,
         };
         // A disconnected host does not stop the run; it only misses events.
-        let _ = self.tx.send(envelope);
+        let _ = inner.tx.send(envelope);
     }
+
+    fn run_id(&self) -> String {
+        lock(&self.inner).run_id.clone()
+    }
+}
+
+struct AttemptRecorder<'a> {
+    inner: &'a EngineInner,
+    emitter: EventEmitter,
+    snapshot: ModelUsageSnapshot,
+}
+
+struct AttemptSpec<'a> {
+    run_id: &'a str,
+    turn_id: Option<u32>,
+    request_id: &'a str,
+    attempt_index: u32,
+    purpose: ModelRequestPurpose,
+    model: Option<String>,
+}
+
+impl<'a> AttemptRecorder<'a> {
+    fn start(
+        inner: &'a EngineInner,
+        emitter: EventEmitter,
+        spec: AttemptSpec<'_>,
+    ) -> Result<Self, EngineError> {
+        let snapshot = ModelUsageSnapshot {
+            run_id: spec.run_id.to_owned(),
+            turn_id: spec.turn_id,
+            request_id: spec.request_id.to_owned(),
+            attempt_id: Uuid::new_v4().to_string(),
+            attempt_index: spec.attempt_index,
+            purpose: spec.purpose,
+            model: spec.model,
+            state: ModelAttemptState::InProgress,
+            revision: 1,
+            provider_usage_final: false,
+            usage: ModelUsage::default(),
+        };
+        let recorder = Self {
+            inner,
+            emitter,
+            snapshot,
+        };
+        recorder.persist_and_emit(&recorder.snapshot, false)?;
+        Ok(recorder)
+    }
+
+    fn finish(&mut self, state: ModelAttemptState) -> Result<(), EngineError> {
+        let mut next = self.snapshot.clone();
+        next.state = state;
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| EngineError::Config("model usage revision overflow".into()))?;
+        self.persist_and_emit(&next, false)?;
+        self.snapshot = next;
+        Ok(())
+    }
+
+    fn persist_and_emit(
+        &self,
+        snapshot: &ModelUsageSnapshot,
+        restored: bool,
+    ) -> Result<(), EngineError> {
+        // Validate the post-append projection before committing provider data,
+        // so maliciously large counters cannot enter the journal and overflow.
+        let mut entries = self.inner.replay()?;
+        let seq = entries.last().map(|entry| entry.seq + 1).unwrap_or(1);
+        entries.push(Journaled {
+            seq,
+            event: TaskEvent::ModelUsageSnapshot {
+                snapshot: snapshot.clone(),
+            },
+        });
+        project_usage(&entries)?;
+        self.inner.append(TaskEvent::ModelUsageSnapshot {
+            snapshot: snapshot.clone(),
+        })?;
+        let entries = self.inner.replay()?;
+        let (run_total, task_total) = totals_for_run(&entries, &snapshot.run_id)?;
+        self.emitter.emit(Event::ModelUsage {
+            turn_id: snapshot.turn_id,
+            request_id: snapshot.request_id.clone(),
+            attempt_id: snapshot.attempt_id.clone(),
+            attempt_index: snapshot.attempt_index,
+            purpose: snapshot.purpose,
+            model: snapshot.model.clone(),
+            state: snapshot.state,
+            revision: snapshot.revision,
+            provider_usage_final: snapshot.provider_usage_final,
+            restored,
+            usage: snapshot.usage.clone(),
+            run_total: Box::new(run_total),
+            task_total: Box::new(task_total),
+        });
+        Ok(())
+    }
+}
+
+impl ModelUsageObserver for AttemptRecorder<'_> {
+    fn on_usage(
+        &mut self,
+        usage: ModelUsage,
+        provider_usage_final: bool,
+    ) -> Result<(), ModelError> {
+        if self.snapshot.usage == usage
+            && self.snapshot.provider_usage_final == provider_usage_final
+        {
+            return Ok(());
+        }
+        let mut next = self.snapshot.clone();
+        next.usage = usage;
+        next.provider_usage_final = provider_usage_final;
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| ModelError::Protocol("model usage revision overflow".into()))?;
+        self.persist_and_emit(&next, false).map_err(|err| {
+            ModelError::Protocol(format!("model usage persistence failed: {err}"))
+        })?;
+        self.snapshot = next;
+        Ok(())
+    }
+}
+
+fn emit_restored_usage(
+    inner: &EngineInner,
+    emitter: &EventEmitter,
+    run_id: &str,
+) -> Result<(), EngineError> {
+    let entries = inner.replay()?;
+    let (run_total, task_total) = totals_for_run(&entries, run_id)?;
+    for (_, snapshot) in latest_usage_snapshots(&entries)
+        .into_iter()
+        .filter(|(_, snapshot)| snapshot.run_id == run_id)
+    {
+        emitter.emit(Event::ModelUsage {
+            turn_id: snapshot.turn_id,
+            request_id: snapshot.request_id,
+            attempt_id: snapshot.attempt_id,
+            attempt_index: snapshot.attempt_index,
+            purpose: snapshot.purpose,
+            model: snapshot.model,
+            state: snapshot.state,
+            revision: snapshot.revision,
+            provider_usage_final: snapshot.provider_usage_final,
+            restored: true,
+            usage: snapshot.usage,
+            run_total: Box::new(run_total.clone()),
+            task_total: Box::new(task_total.clone()),
+        });
+    }
+    Ok(())
 }
 
 /// A `DeltaSink` that forwards each streamed text slice to the host as an
@@ -1358,6 +1538,9 @@ async fn run_loop(
     if view.status != RunStatus::Running {
         return Ok(LoopOutcome::AlreadyTerminal(view.status));
     }
+    if resume {
+        emit_restored_usage(inner, emitter, &current_run_id)?;
+    }
 
     let exempt = if resume {
         pending_call_keys(&entries)
@@ -1475,23 +1658,46 @@ async fn run_loop(
         }
 
         let tool_specs = inner.tool_specs();
-        messages =
-            prepare_working_view(inner, &current_run_id, &exempt, &tool_specs, run_options).await?;
+        messages = prepare_working_view(
+            inner,
+            emitter,
+            &current_run_id,
+            turn_id,
+            &exempt,
+            &tool_specs,
+            run_options,
+        )
+        .await?;
         inner.ensure_healthy()?;
         if let Err(failure) = check_request_budget(inner, &messages, &tool_specs, run_options) {
             return Ok(LoopOutcome::Failed(failure));
         }
         let source_upto_seq = lock(&inner.taskline).next_seq().saturating_sub(1);
+        let request_id = Uuid::new_v4().to_string();
         inner.append(TaskEvent::RequestSnapshot {
             run_id: current_run_id.clone(),
             turn_id,
+            request_id: request_id.clone(),
             source_upto_seq,
             request_sha256: request_sha256(&messages, &tool_specs, run_options),
             messages: snapshot_messages(&messages),
             tools: tool_specs.clone(),
             run_options: run_options.clone(),
         })?;
-        let reply = match advance(inner, inbox, emitter, &messages, &tool_specs, run_options).await
+        let reply = match advance(
+            inner,
+            inbox,
+            emitter,
+            AdvanceRequest {
+                run_id: &current_run_id,
+                turn_id,
+                request_id: &request_id,
+                messages: &messages,
+                tool_specs: &tool_specs,
+                run_options,
+            },
+        )
+        .await?
         {
             ChatOutcome::Reply(reply) => reply,
             ChatOutcome::Cancelled => {
@@ -1592,7 +1798,9 @@ fn request_sha256(
 
 async fn prepare_working_view(
     inner: &EngineInner,
+    emitter: &EventEmitter,
     run_id: &str,
+    turn_id: u32,
     exempt: &HashSet<(u32, String)>,
     tools: &[ToolSpec],
     run_options: &ResolvedRunOptions,
@@ -1620,6 +1828,7 @@ async fn prepare_working_view(
                     !matches!(
                         entry.event,
                         TaskEvent::RequestSnapshot { .. }
+                            | TaskEvent::ModelUsageSnapshot { .. }
                             | TaskEvent::ContextCompacted { .. }
                             | TaskEvent::ContextCompactionFailed { .. }
                             | TaskEvent::ToolExecutionStarted { .. }
@@ -1635,26 +1844,46 @@ async fn prepare_working_view(
                 ),
                 Message::user(source),
             ];
-            let summary_result =
-                if check_request_budget(inner, &summary_messages, &[], run_options).is_err() {
-                    Err("summary source exceeds the frozen context budget".to_owned())
-                } else {
-                    match tokio::time::timeout(
-                        inner.config.model_timeout,
-                        inner
-                            .model
-                            .chat_with_options(&summary_messages, &[], run_options),
-                    )
-                    .await
-                    {
-                        Ok(Ok(reply)) => reply
-                            .text
-                            .filter(|text| !text.trim().is_empty())
-                            .ok_or_else(|| "summary model returned no text".to_owned()),
-                        Ok(Err(err)) => Err(err.to_string()),
-                        Err(_) => Err("summary request timed out".to_owned()),
-                    }
+            let summary_result = if check_request_budget(inner, &summary_messages, &[], run_options)
+                .is_err()
+            {
+                Err("summary source exceeds the frozen context budget".to_owned())
+            } else {
+                let request_id = Uuid::new_v4().to_string();
+                let mut recorder = AttemptRecorder::start(
+                    inner,
+                    emitter.clone(),
+                    AttemptSpec {
+                        run_id,
+                        turn_id: Some(turn_id),
+                        request_id: &request_id,
+                        attempt_index: 1,
+                        purpose: ModelRequestPurpose::Compaction,
+                        model: run_options.model.clone(),
+                    },
+                )?;
+                let result = tokio::time::timeout(
+                    inner.config.model_timeout,
+                    inner
+                        .model
+                        .chat_with_usage(&summary_messages, &[], run_options, &mut recorder),
+                )
+                .await;
+                let state = match &result {
+                    Ok(Ok(_)) => ModelAttemptState::Succeeded,
+                    Ok(Err(_)) => ModelAttemptState::Failed,
+                    Err(_) => ModelAttemptState::TimedOut,
                 };
+                recorder.finish(state)?;
+                match result {
+                    Ok(Ok(reply)) => reply
+                        .text
+                        .filter(|text| !text.trim().is_empty())
+                        .ok_or_else(|| "summary model returned no text".to_owned()),
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(_) => Err("summary request timed out".to_owned()),
+                }
+            };
             match summary_result {
                 Ok(summary) => {
                     inner.append(TaskEvent::ContextCompacted {
@@ -1855,35 +2084,66 @@ fn check_request_budget(
 /// host never keeps a half-streamed answer alongside the retried whole text.
 /// Cancellation and timeout are returned as-is (no fallback): cancel is the
 /// host's intent, and a timed-out stream would only time out again.
+struct AdvanceRequest<'a> {
+    run_id: &'a str,
+    turn_id: u32,
+    request_id: &'a str,
+    messages: &'a [Message],
+    tool_specs: &'a [ToolSpec],
+    run_options: &'a ResolvedRunOptions,
+}
+
 async fn advance(
     inner: &EngineInner,
     inbox: &mut ControlInbox,
     emitter: &mut EventEmitter,
-    messages: &[Message],
-    tool_specs: &[ToolSpec],
-    run_options: &ResolvedRunOptions,
-) -> ChatOutcome {
+    request: AdvanceRequest<'_>,
+) -> Result<ChatOutcome, EngineError> {
+    if inbox.take_cancelled() {
+        return Ok(ChatOutcome::Cancelled);
+    }
+    let mut next_attempt_index = 1;
     if inner.model.supports_streaming() {
         let emitted_any;
         let stream_outcome = {
+            let mut recorder = AttemptRecorder::start(
+                inner,
+                emitter.clone(),
+                AttemptSpec {
+                    run_id: request.run_id,
+                    turn_id: Some(request.turn_id),
+                    request_id: request.request_id,
+                    attempt_index: next_attempt_index,
+                    purpose: ModelRequestPurpose::Advance,
+                    model: request.run_options.model.clone(),
+                },
+            )?;
+            next_attempt_index += 1;
             let mut sink = EmitSink::new(emitter);
             let outcome = inbox
                 .chat_stream(
-                    inner.model.as_ref(),
-                    messages,
-                    tool_specs,
+                    ModelCall {
+                        model: inner.model.as_ref(),
+                        messages: request.messages,
+                        tools: request.tool_specs,
+                        options: request.run_options,
+                        timeout: inner.config.model_timeout,
+                    },
                     &mut sink,
-                    run_options,
-                    inner.config.model_timeout,
+                    &mut recorder,
                 )
                 .await;
             emitted_any = sink.emitted_any;
+            recorder.finish(attempt_state(&outcome))?;
             outcome
         };
         match stream_outcome {
-            ChatOutcome::Reply(reply) => return ChatOutcome::Reply(reply),
-            ChatOutcome::Cancelled => return ChatOutcome::Cancelled,
-            ChatOutcome::Timeout => return ChatOutcome::Timeout,
+            ChatOutcome::Reply(reply) => return Ok(ChatOutcome::Reply(reply)),
+            ChatOutcome::Cancelled => return Ok(ChatOutcome::Cancelled),
+            ChatOutcome::Timeout => return Ok(ChatOutcome::Timeout),
+            ChatOutcome::Failed(err) if !err.allows_stream_fallback() => {
+                return Ok(ChatOutcome::Failed(err));
+            }
             ChatOutcome::Failed(_) => {
                 // Fall through to the non-streaming retry below. Discard any
                 // deltas already shown for this turn first.
@@ -1894,15 +2154,44 @@ async fn advance(
         }
     }
 
-    inbox
+    if inbox.take_cancelled() {
+        return Ok(ChatOutcome::Cancelled);
+    }
+    let mut recorder = AttemptRecorder::start(
+        inner,
+        emitter.clone(),
+        AttemptSpec {
+            run_id: request.run_id,
+            turn_id: Some(request.turn_id),
+            request_id: request.request_id,
+            attempt_index: next_attempt_index,
+            purpose: ModelRequestPurpose::Advance,
+            model: request.run_options.model.clone(),
+        },
+    )?;
+    let outcome = inbox
         .chat(
-            inner.model.as_ref(),
-            messages,
-            tool_specs,
-            run_options,
-            inner.config.model_timeout,
+            ModelCall {
+                model: inner.model.as_ref(),
+                messages: request.messages,
+                tools: request.tool_specs,
+                options: request.run_options,
+                timeout: inner.config.model_timeout,
+            },
+            &mut recorder,
         )
-        .await
+        .await;
+    recorder.finish(attempt_state(&outcome))?;
+    Ok(outcome)
+}
+
+fn attempt_state(outcome: &ChatOutcome) -> ModelAttemptState {
+    match outcome {
+        ChatOutcome::Reply(_) => ModelAttemptState::Succeeded,
+        ChatOutcome::Failed(_) => ModelAttemptState::Failed,
+        ChatOutcome::Cancelled => ModelAttemptState::Cancelled,
+        ChatOutcome::Timeout => ModelAttemptState::TimedOut,
+    }
 }
 
 async fn execute_batch(
@@ -1937,7 +2226,7 @@ async fn execute_batch(
                     idempotent: true,
                 })?;
             }
-            let output = execute_detail_get(inner, &emitter.run_id, &call.args);
+            let output = execute_detail_get(inner, &emitter.run_id(), &call.args);
             record_tool_output(inner, batch, call, output, messages, emitter)?;
             continue;
         }
@@ -2074,7 +2363,7 @@ async fn execute_batch(
                     &call.name,
                     call.args.clone(),
                     ToolCallContext {
-                        run_id: emitter.run_id.clone(),
+                        run_id: emitter.run_id(),
                         call_id: call.call_id.clone(),
                         operation_id: operation_id.clone(),
                     },
@@ -2458,6 +2747,7 @@ fn hydrate(
             | TaskEvent::ConfirmationDecision { .. }
             | TaskEvent::EscapeHatchUsed { .. }
             | TaskEvent::RequestSnapshot { .. }
+            | TaskEvent::ModelUsageSnapshot { .. }
             | TaskEvent::ContextCompacted { .. }
             | TaskEvent::ContextCompactionFailed { .. }
             | TaskEvent::ToolExecutionStarted { .. }
@@ -2576,6 +2866,7 @@ fn latest_batch(entries: &[Journaled]) -> Option<Batch> {
             | TaskEvent::Steered { .. }
             | TaskEvent::EscapeHatchUsed { .. }
             | TaskEvent::RequestSnapshot { .. }
+            | TaskEvent::ModelUsageSnapshot { .. }
             | TaskEvent::ContextCompacted { .. }
             | TaskEvent::ContextCompactionFailed { .. }
             | TaskEvent::ToolExecutionStarted { .. } => {}
@@ -2671,6 +2962,7 @@ fn open_turn_id(entries: &[Journaled]) -> Option<u32> {
         match &entry.event {
             TaskEvent::TurnStarted { turn_id } => return Some(*turn_id),
             TaskEvent::RequestSnapshot { .. }
+            | TaskEvent::ModelUsageSnapshot { .. }
             | TaskEvent::ContextCompacted { .. }
             | TaskEvent::ContextCompactionFailed { .. }
             | TaskEvent::Steered { .. } => continue,
@@ -2797,7 +3089,7 @@ async fn finalize(
     inner: Arc<EngineInner>,
     run_id: String,
     status: Arc<Mutex<RunStatus>>,
-    mut emitter: EventEmitter,
+    emitter: EventEmitter,
     outcome: LoopOutcome,
 ) -> bool {
     // Lock order is always active_run -> taskline. This avoids a deadlock with
@@ -3437,9 +3729,13 @@ mod tests {
                 .unwrap();
         }
 
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let emitter = EventEmitter::new("run".into(), event_tx);
         let messages = prepare_working_view(
             &engine.inner,
+            &emitter,
             "run",
+            21,
             &HashSet::new(),
             &engine.inner.tool_specs(),
             &options,
@@ -3452,6 +3748,15 @@ mod tests {
             .unwrap()
             .iter()
             .any(|entry| matches!(entry.event, TaskEvent::ContextCompacted { version: 1, .. })));
+        assert!(engine.inner.replay().unwrap().iter().any(|entry| matches!(
+            entry.event,
+            TaskEvent::ModelUsageSnapshot {
+                snapshot: ModelUsageSnapshot {
+                    purpose: ModelRequestPurpose::Compaction,
+                    ..
+                }
+            }
+        )));
         assert!(messages.iter().any(|message| {
             message
                 .text_content()

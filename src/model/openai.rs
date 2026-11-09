@@ -9,7 +9,8 @@ use serde_json::{json, Map, Value};
 
 use crate::model::{
     ContentBlock, ImageSource, Message, ModelClient, ModelContextProfile, ModelError, ModelReply,
-    ReasoningEffort, ReasoningRequest, ResolvedRunOptions, RunOptions, ToolCall,
+    ModelUsage, ModelUsageObserver, ReasoningEffort, ReasoningRequest, ResolvedRunOptions,
+    RunOptions, ToolCall,
 };
 use crate::tools::ToolSpec;
 
@@ -22,6 +23,7 @@ pub struct OpenAiClient {
     timeout: Duration,
     image_support: bool,
     reasoning_effort_support: ReasoningEffortSupport,
+    usage_reporting: UsageReporting,
     default_context_profile: ModelContextProfile,
     model_context_profiles: HashMap<String, ModelContextProfile>,
 }
@@ -34,6 +36,13 @@ pub enum ReasoningEffortSupport {
     Unsupported,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UsageReporting {
+    #[default]
+    Passive,
+    StreamIncludeUsage,
+}
+
 impl fmt::Debug for OpenAiClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenAiClient")
@@ -44,6 +53,7 @@ impl fmt::Debug for OpenAiClient {
             .field("timeout", &self.timeout)
             .field("image_support", &self.image_support)
             .field("reasoning_effort_support", &self.reasoning_effort_support)
+            .field("usage_reporting", &self.usage_reporting)
             .finish()
     }
 }
@@ -62,6 +72,7 @@ impl OpenAiClient {
             timeout: Duration::from_secs(120),
             image_support: false,
             reasoning_effort_support: ReasoningEffortSupport::Unknown,
+            usage_reporting: UsageReporting::Passive,
             default_context_profile: ModelContextProfile::default(),
             model_context_profiles: HashMap::new(),
         }
@@ -81,6 +92,13 @@ impl OpenAiClient {
 
     pub fn with_reasoning_effort_support(mut self, support: ReasoningEffortSupport) -> Self {
         self.reasoning_effort_support = support;
+        self
+    }
+
+    /// Explicit provider capability. Passive mode parses unsolicited usage
+    /// without mutating requests; include-usage mode sends the stream option.
+    pub fn with_usage_reporting(mut self, usage_reporting: UsageReporting) -> Self {
+        self.usage_reporting = usage_reporting;
         self
     }
 
@@ -167,6 +185,9 @@ impl OpenAiClient {
         );
         body.insert("messages".into(), Value::Array(messages));
         body.insert("stream".into(), Value::Bool(stream));
+        if stream && self.usage_reporting == UsageReporting::StreamIncludeUsage {
+            body.insert("stream_options".into(), json!({"include_usage": true}));
+        }
         let effort = match options.reasoning_request {
             ReasoningRequest::Omitted => None,
             ReasoningRequest::Low => Some("low"),
@@ -274,6 +295,162 @@ fn parse_streamed_arguments(raw: &str, call_label: &str) -> Result<Value, ModelE
     })
 }
 
+struct NoopUsageObserver;
+
+impl ModelUsageObserver for NoopUsageObserver {
+    fn on_usage(
+        &mut self,
+        _usage: ModelUsage,
+        _provider_usage_final: bool,
+    ) -> Result<(), ModelError> {
+        Ok(())
+    }
+}
+
+async fn chat_with_usage_impl(
+    client: &OpenAiClient,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    options: &ResolvedRunOptions,
+    observer: &mut dyn ModelUsageObserver,
+) -> Result<ModelReply, ModelError> {
+    if client.api_key.is_empty() {
+        return Err(ModelError::MissingKey);
+    }
+    let body = client.build_body(messages, tools, false, options)?;
+    let request = client
+        .authorized(
+            client
+                .client
+                .post(client.endpoint())
+                .timeout(client.timeout),
+        )
+        .json(&body);
+    let response = request.send().await.map_err(|err| {
+        if err.is_timeout() {
+            ModelError::Timeout
+        } else {
+            ModelError::Request(client.redact(err.to_string()))
+        }
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(ModelError::Http {
+            status: status.as_u16(),
+            body: client.redact(body),
+        });
+    }
+
+    let response: ChatResponse = response
+        .json()
+        .await
+        .map_err(|err| ModelError::Protocol(client.redact(err.to_string())))?;
+    if let Some(usage) = response.usage {
+        observer.on_usage(usage.into_model_usage(), true)?;
+    }
+    let choice = response
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| ModelError::Protocol("response contained no choices".into()))?;
+    let response_tool_calls = choice.message.tool_calls.unwrap_or_default();
+    let mut tool_calls = Vec::with_capacity(response_tool_calls.len());
+    for (index, call) in response_tool_calls.into_iter().enumerate() {
+        let args = coerce_arguments(call.function.arguments, &call.id)?;
+        let call_id = if call.id.is_empty() {
+            format!("call_{index}")
+        } else {
+            call.id
+        };
+        tool_calls.push(ToolCall {
+            call_id,
+            name: call.function.name,
+            args,
+        });
+    }
+    Ok(ModelReply {
+        text: choice.message.content,
+        tool_calls,
+    })
+}
+
+async fn chat_stream_with_usage_impl(
+    client: &OpenAiClient,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    sink: &mut dyn crate::model::DeltaSink,
+    options: &ResolvedRunOptions,
+    observer: &mut dyn ModelUsageObserver,
+) -> Result<ModelReply, ModelError> {
+    use futures_util::StreamExt as _;
+
+    if client.api_key.is_empty() {
+        return Err(ModelError::MissingKey);
+    }
+    let body = client.build_body(messages, tools, true, options)?;
+    let request = client
+        .authorized(
+            client
+                .client
+                .post(client.endpoint())
+                .timeout(client.timeout),
+        )
+        .json(&body);
+    let response = request.send().await.map_err(|err| {
+        if err.is_timeout() {
+            ModelError::Timeout
+        } else {
+            ModelError::Request(client.redact(err.to_string()))
+        }
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let body = client.redact(body);
+        if status.as_u16() == 400
+            && client.usage_reporting == UsageReporting::StreamIncludeUsage
+            && is_usage_capability_rejection(&body)
+        {
+            return Err(ModelError::UsageCapability(body));
+        }
+        return Err(ModelError::Http {
+            status: status.as_u16(),
+            body,
+        });
+    }
+
+    let mut acc = StreamAccumulator::default();
+    let mut buffer = String::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| ModelError::Request(client.redact(err.to_string())))?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(frame) = take_sse_frame(&mut buffer) {
+            if process_sse_frame(&frame, &mut acc, sink, observer)
+                .map_err(|err| client.sanitize_error(err))?
+            {
+                return acc.into_reply().map_err(|err| client.sanitize_error(err));
+            }
+        }
+    }
+    if !buffer.trim().is_empty() {
+        let frame = std::mem::take(&mut buffer);
+        let _ = process_sse_frame(&frame, &mut acc, sink, observer)
+            .map_err(|err| client.sanitize_error(err))?;
+    }
+    acc.into_reply().map_err(|err| client.sanitize_error(err))
+}
+
+fn is_usage_capability_rejection(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    (body.contains("stream_options") || body.contains("include_usage"))
+        && (body.contains("unsupported")
+            || body.contains("unknown")
+            || body.contains("unrecognized")
+            || body.contains("invalid"))
+}
+
 #[async_trait::async_trait]
 impl ModelClient for OpenAiClient {
     async fn chat(
@@ -335,61 +512,18 @@ impl ModelClient for OpenAiClient {
         tools: &[ToolSpec],
         options: &ResolvedRunOptions,
     ) -> Result<ModelReply, ModelError> {
-        if self.api_key.is_empty() {
-            return Err(ModelError::MissingKey);
-        }
-        let body = self.build_body(messages, tools, false, options)?;
+        let mut observer = NoopUsageObserver;
+        chat_with_usage_impl(self, messages, tools, options, &mut observer).await
+    }
 
-        let request = self
-            .authorized(self.client.post(self.endpoint()).timeout(self.timeout))
-            .json(&body);
-
-        let response = request.send().await.map_err(|err| {
-            if err.is_timeout() {
-                ModelError::Timeout
-            } else {
-                ModelError::Request(self.redact(err.to_string()))
-            }
-        })?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(ModelError::Http {
-                status: status.as_u16(),
-                body: self.redact(body),
-            });
-        }
-
-        let response: ChatResponse = response
-            .json()
-            .await
-            .map_err(|err| ModelError::Protocol(self.redact(err.to_string())))?;
-        let choice = response
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| ModelError::Protocol("response contained no choices".into()))?;
-
-        let response_tool_calls = choice.message.tool_calls.unwrap_or_default();
-        let mut tool_calls = Vec::with_capacity(response_tool_calls.len());
-        for (index, call) in response_tool_calls.into_iter().enumerate() {
-            let args = coerce_arguments(call.function.arguments, &call.id)?;
-            let call_id = if call.id.is_empty() {
-                format!("call_{index}")
-            } else {
-                call.id
-            };
-            tool_calls.push(ToolCall {
-                call_id,
-                name: call.function.name,
-                args,
-            });
-        }
-
-        Ok(ModelReply {
-            text: choice.message.content,
-            tool_calls,
-        })
+    async fn chat_with_usage(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        options: &ResolvedRunOptions,
+        observer: &mut dyn ModelUsageObserver,
+    ) -> Result<ModelReply, ModelError> {
+        chat_with_usage_impl(self, messages, tools, options, observer).await
     }
 
     async fn chat_stream(
@@ -410,57 +544,19 @@ impl ModelClient for OpenAiClient {
         sink: &mut dyn crate::model::DeltaSink,
         options: &ResolvedRunOptions,
     ) -> Result<ModelReply, ModelError> {
-        use futures_util::StreamExt as _;
+        let mut observer = NoopUsageObserver;
+        chat_stream_with_usage_impl(self, messages, tools, sink, options, &mut observer).await
+    }
 
-        if self.api_key.is_empty() {
-            return Err(ModelError::MissingKey);
-        }
-        let body = self.build_body(messages, tools, true, options)?;
-        let request = self
-            .authorized(self.client.post(self.endpoint()).timeout(self.timeout))
-            .json(&body);
-
-        let response = request.send().await.map_err(|err| {
-            if err.is_timeout() {
-                ModelError::Timeout
-            } else {
-                ModelError::Request(self.redact(err.to_string()))
-            }
-        })?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(ModelError::Http {
-                status: status.as_u16(),
-                body: self.redact(body),
-            });
-        }
-
-        let mut acc = StreamAccumulator::default();
-        let mut buffer = String::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|err| ModelError::Request(self.redact(err.to_string())))?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-            // SSE frames are separated by a blank line. Process every complete
-            // frame currently in the buffer, leaving any partial tail for the
-            // next chunk. Both LF and CRLF framing are accepted.
-            while let Some(frame) = take_sse_frame(&mut buffer) {
-                if process_sse_frame(&frame, &mut acc, sink)
-                    .map_err(|err| self.sanitize_error(err))?
-                {
-                    // `[DONE]` sentinel seen; no more data frames follow.
-                    return acc.into_reply().map_err(|err| self.sanitize_error(err));
-                }
-            }
-        }
-        // Stream ended without an explicit [DONE]; flush any trailing frame.
-        if !buffer.trim().is_empty() {
-            let frame = std::mem::take(&mut buffer);
-            let _ = process_sse_frame(&frame, &mut acc, sink)
-                .map_err(|err| self.sanitize_error(err))?;
-        }
-        acc.into_reply().map_err(|err| self.sanitize_error(err))
+    async fn chat_stream_with_usage(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        sink: &mut dyn crate::model::DeltaSink,
+        options: &ResolvedRunOptions,
+        observer: &mut dyn ModelUsageObserver,
+    ) -> Result<ModelReply, ModelError> {
+        chat_stream_with_usage_impl(self, messages, tools, sink, options, observer).await
     }
 
     fn supports_streaming(&self) -> bool {
@@ -495,6 +591,7 @@ fn process_sse_frame(
     frame: &str,
     acc: &mut StreamAccumulator,
     sink: &mut dyn crate::model::DeltaSink,
+    observer: &mut dyn ModelUsageObserver,
 ) -> Result<bool, ModelError> {
     for line in frame.lines() {
         let line = line.trim_start();
@@ -510,6 +607,10 @@ fn process_sse_frame(
         }
         let chunk: StreamChunk = serde_json::from_str(data)
             .map_err(|err| ModelError::Protocol(format!("invalid stream chunk: {err}")))?;
+        let provider_usage_final = chunk.choices.is_empty();
+        if let Some(usage) = chunk.usage {
+            observer.on_usage(usage.into_model_usage(), provider_usage_final)?;
+        }
         for choice in chunk.choices {
             if let Some(text) = choice.delta.content {
                 if !text.is_empty() {
@@ -614,6 +715,50 @@ fn tool_json(tool: &ToolSpec) -> Value {
 struct ChatResponse {
     #[serde(default)]
     choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<ProviderUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProviderUsage {
+    #[serde(default, alias = "input_tokens")]
+    prompt_tokens: Option<u64>,
+    #[serde(default, alias = "output_tokens")]
+    completion_tokens: Option<u64>,
+    #[serde(default)]
+    total_tokens: Option<u64>,
+    #[serde(default, alias = "input_tokens_details")]
+    prompt_tokens_details: Option<PromptTokenDetails>,
+    #[serde(default, alias = "output_tokens_details")]
+    completion_tokens_details: Option<CompletionTokenDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptTokenDetails {
+    #[serde(default, alias = "cached_input_tokens")]
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionTokenDetails {
+    #[serde(default, alias = "reasoning_output_tokens")]
+    reasoning_tokens: Option<u64>,
+}
+
+impl ProviderUsage {
+    fn into_model_usage(self) -> ModelUsage {
+        ModelUsage {
+            input_tokens: self.prompt_tokens,
+            output_tokens: self.completion_tokens,
+            total_tokens: self.total_tokens,
+            cached_input_tokens: self
+                .prompt_tokens_details
+                .and_then(|details| details.cached_tokens),
+            reasoning_output_tokens: self
+                .completion_tokens_details
+                .and_then(|details| details.reasoning_tokens),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -649,6 +794,8 @@ struct ResponseFunction {
 struct StreamChunk {
     #[serde(default)]
     choices: Vec<StreamChoice>,
+    #[serde(default)]
+    usage: Option<ProviderUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -704,6 +851,22 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct CollectUsage {
+        snapshots: Vec<(ModelUsage, bool)>,
+    }
+
+    impl ModelUsageObserver for CollectUsage {
+        fn on_usage(
+            &mut self,
+            usage: ModelUsage,
+            provider_usage_final: bool,
+        ) -> Result<(), ModelError> {
+            self.snapshots.push((usage, provider_usage_final));
+            Ok(())
+        }
+    }
+
     fn client(image_support: bool) -> OpenAiClient {
         OpenAiClient::new("http://localhost", "test", "fake").with_image_support(image_support)
     }
@@ -740,6 +903,24 @@ mod tests {
                 );
                 stream.write_all(response.as_bytes()).unwrap();
             }
+        });
+        (format!("http://{address}/v1"), handle)
+    }
+
+    fn json_server(body: Value) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = body.to_string();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 8192];
+            let _ = stream.read(&mut request).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
         });
         (format!("http://{address}/v1"), handle)
     }
@@ -806,6 +987,13 @@ mod tests {
             .build_body(&[Message::user("hello")], &[], true, &automatic)
             .unwrap();
         assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("stream_options").is_none());
+
+        let include = client
+            .with_usage_reporting(UsageReporting::StreamIncludeUsage)
+            .build_body(&[Message::user("hello")], &[], true, &automatic)
+            .unwrap();
+        assert_eq!(include["stream_options"]["include_usage"], true);
     }
 
     #[test]
@@ -849,6 +1037,80 @@ mod tests {
             .block_on(client.chat_with_options(&[Message::user("hello")], &[], &options))
             .unwrap_err();
         assert_eq!(err.reason(), crate::event::ErrorReason::UnsupportedParam);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn non_stream_response_reports_normalized_usage() {
+        let (base_url, server) = json_server(json!({
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {
+                "prompt_tokens": 9,
+                "completion_tokens": 3,
+                "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 4},
+                "completion_tokens_details": {"reasoning_tokens": 2}
+            }
+        }));
+        let client = OpenAiClient::new(base_url, "test", "fake");
+        let options = client.resolve_run_options(&RunOptions::default()).unwrap();
+        let mut observer = CollectUsage::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let reply = runtime
+            .block_on(client.chat_with_usage(
+                &[Message::user("hello")],
+                &[],
+                &options,
+                &mut observer,
+            ))
+            .unwrap();
+        assert_eq!(reply.text.as_deref(), Some("ok"));
+        assert_eq!(
+            observer.snapshots,
+            vec![(
+                ModelUsage {
+                    input_tokens: Some(9),
+                    output_tokens: Some(3),
+                    total_tokens: Some(12),
+                    cached_input_tokens: Some(4),
+                    reasoning_output_tokens: Some(2),
+                },
+                true,
+            )]
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn include_usage_rejection_has_a_non_fallback_error() {
+        let (base_url, server) = error_server(
+            "400 Bad Request",
+            "unsupported stream_options.include_usage",
+            1,
+        );
+        let client = OpenAiClient::new(base_url, "test", "fake")
+            .with_usage_reporting(UsageReporting::StreamIncludeUsage);
+        let options = client.resolve_run_options(&RunOptions::default()).unwrap();
+        let mut sink = CollectSink::default();
+        let mut observer = CollectUsage::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = runtime
+            .block_on(client.chat_stream_with_usage(
+                &[Message::user("hello")],
+                &[],
+                &mut sink,
+                &options,
+                &mut observer,
+            ))
+            .unwrap_err();
+        assert!(matches!(&err, ModelError::UsageCapability(_)));
+        assert!(!err.allows_stream_fallback());
         server.join().unwrap();
     }
 
@@ -1015,6 +1277,7 @@ mod tests {
     fn streamed_text_and_tool_arguments_are_accumulated_by_index() {
         let mut acc = StreamAccumulator::default();
         let mut sink = CollectSink::default();
+        let mut observer = NoopUsageObserver;
         let chunks = [
             json!({"choices": [{"delta": {"content": "hel"}}]}),
             json!({"choices": [{"delta": {"content": "lo"}}]}),
@@ -1030,7 +1293,7 @@ mod tests {
         ];
         for chunk in chunks {
             let frame = format!("data: {chunk}");
-            assert!(!process_sse_frame(&frame, &mut acc, &mut sink).unwrap());
+            assert!(!process_sse_frame(&frame, &mut acc, &mut sink, &mut observer).unwrap());
         }
 
         assert_eq!(sink.text, "hello");
@@ -1049,7 +1312,8 @@ mod tests {
         let frame = format!("data: {first}\ndata: {second}");
         let mut acc = StreamAccumulator::default();
         let mut sink = CollectSink::default();
-        process_sse_frame(&frame, &mut acc, &mut sink).unwrap();
+        let mut observer = NoopUsageObserver;
+        process_sse_frame(&frame, &mut acc, &mut sink, &mut observer).unwrap();
         assert_eq!(sink.text, "ab");
         assert_eq!(acc.into_reply().unwrap().text.as_deref(), Some("ab"));
     }
@@ -1063,7 +1327,14 @@ mod tests {
         }]}}]});
         let mut acc = StreamAccumulator::default();
         let mut sink = CollectSink::default();
-        process_sse_frame(&format!("data: {chunk}"), &mut acc, &mut sink).unwrap();
+        let mut observer = NoopUsageObserver;
+        process_sse_frame(
+            &format!("data: {chunk}"),
+            &mut acc,
+            &mut sink,
+            &mut observer,
+        )
+        .unwrap();
         assert!(matches!(acc.into_reply(), Err(ModelError::Protocol(_))));
     }
 
@@ -1071,6 +1342,53 @@ mod tests {
     fn the_done_sentinel_ends_the_stream() {
         let mut acc = StreamAccumulator::default();
         let mut sink = CollectSink::default();
-        assert!(process_sse_frame("data: [DONE]", &mut acc, &mut sink).unwrap());
+        let mut observer = NoopUsageObserver;
+        assert!(process_sse_frame("data: [DONE]", &mut acc, &mut sink, &mut observer).unwrap());
+    }
+
+    #[test]
+    fn usage_only_stream_tail_is_reported_as_final_without_text() {
+        let chunk = json!({
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 4,
+                "total_tokens": 16,
+                "prompt_tokens_details": {"cached_tokens": 5},
+                "completion_tokens_details": {"reasoning_tokens": 2}
+            }
+        });
+        let mut acc = StreamAccumulator::default();
+        let mut sink = CollectSink::default();
+        let mut observer = CollectUsage::default();
+        assert!(!process_sse_frame(
+            &format!("data: {chunk}"),
+            &mut acc,
+            &mut sink,
+            &mut observer,
+        )
+        .unwrap());
+        assert!(sink.text.is_empty());
+        assert_eq!(
+            observer.snapshots,
+            vec![(
+                ModelUsage {
+                    input_tokens: Some(12),
+                    output_tokens: Some(4),
+                    total_tokens: Some(16),
+                    cached_input_tokens: Some(5),
+                    reasoning_output_tokens: Some(2),
+                },
+                true,
+            )]
+        );
+    }
+
+    #[test]
+    fn negative_or_oversized_provider_usage_is_rejected() {
+        for value in [json!(-1), json!("18446744073709551616")] {
+            let chunk = json!({"choices": [], "usage": {"prompt_tokens": value}});
+            assert!(serde_json::from_value::<StreamChunk>(chunk).is_err());
+        }
     }
 }

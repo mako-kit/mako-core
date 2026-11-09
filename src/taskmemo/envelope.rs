@@ -20,9 +20,10 @@ use crate::taskmemo::taskline::{
     IMPORT_INCOMPLETE_FILE, TASKDIR_LOCK_FILE,
 };
 use crate::taskmemo::types::ImageSource;
+use crate::taskmemo::usage::{project_usage, UsageProjectionError};
 
-pub const SCHEMA_VERSION: u32 = 4;
-pub const SUPPORTED_SCHEMA_VERSIONS: &[u32] = &[1, 2, 3, 4];
+pub const SCHEMA_VERSION: u32 = 5;
+pub const SUPPORTED_SCHEMA_VERSIONS: &[u32] = &[1, 2, 3, 4, 5];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -100,6 +101,9 @@ pub enum EnvelopeError {
     #[error("detailbook error: {0}")]
     Detail(#[from] DetailError),
 
+    #[error("model usage projection error: {0}")]
+    Usage(#[from] UsageProjectionError),
+
     #[error("I/O error at {path:?}: {source}")]
     Io {
         path: PathBuf,
@@ -137,6 +141,7 @@ pub fn export_taskmemo(
         None => all_entries,
     };
     let snapshot_upto_seq = entries.last().map(|entry| entry.seq).unwrap_or(0);
+    project_usage(&entries)?;
 
     let mut manifest = Vec::new();
     let mut seen_keys = HashSet::new();
@@ -212,6 +217,7 @@ pub fn load_taskmemo(
             });
         }
     }
+    project_usage(&payload.taskline)?;
 
     let journal_refs = collect_journal_refs(&payload.taskline);
     let manifest = collect_manifest(&payload.manifest)?;

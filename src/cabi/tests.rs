@@ -1309,7 +1309,9 @@ fn background_panic_closes_without_a_terminal_event_and_poisoning_is_recoverable
     assert_eq!(mako_submit(engine, b"panic".as_ptr(), 5, &mut run), MAKO_OK);
     let events = drain_until_closed(run);
     assert!(
-        events.is_empty(),
+        events
+            .iter()
+            .all(|event| event_type(event) == "model_usage"),
         "panic must not synthesize a terminal event"
     );
     assert_eq!(mako_task_status(engine), MAKO_STATUS_RUNNING);
@@ -1451,8 +1453,8 @@ fn conversation_pages_use_stable_journal_cursors() {
     }
 
     assert_eq!(types, ["user", "assistant", "terminal"]);
-    assert_eq!(cursor, 6);
-    assert_eq!(engine.engine.conversation(0, 100).unwrap().next_cursor, 6);
+    assert_eq!(cursor, 8);
+    assert_eq!(engine.engine.conversation(0, 100).unwrap().next_cursor, 8);
 }
 
 fn image_running_taskdir(taskdir: &std::path::Path) -> crate::taskmemo::envelope::Envelope {

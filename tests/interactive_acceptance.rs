@@ -279,7 +279,10 @@ async fn streamed_text_accumulates_and_only_the_final_text_is_journaled() {
     let events = drain(&mut stream).await;
 
     assert_eq!(deltas(&events), "Hello");
-    assert!(matches!(events[0], Event::TextDelta { .. }));
+    assert!(matches!(events[0], Event::ModelUsage { .. }));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, Event::TextDelta { .. })));
     assert!(events
         .iter()
         .any(|event| matches!(event, Event::Text { text } if text == "Hello")));

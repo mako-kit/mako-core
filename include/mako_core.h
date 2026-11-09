@@ -99,6 +99,9 @@ enum MakoDecisionCode {
  *                                                 // whose history contains images
  *   "reasoning_effort_support": "unknown",        // unknown | supported |
  *                                                 // unsupported; host-declared
+ *   "usage_reporting": "passive",                // passive (default) or
+ *                                                 // stream_include_usage;
+ *                                                 // host-declared capability
  *   "approval_mode": "on-request",                // read-only | on-request | full-access
  *   "allowed_tools": ["mako__project__check"],      // optional; empty means all
  *   "mcp_servers": [{                              // optional external MCP servers
@@ -369,6 +372,8 @@ int32_t mako_complete_host_tool(MakoEngine *engine,
  * action_result events carry the same machine cause when is_error is true:
  * {"type":"action_result", ..., "is_error":true, "error_reason":"tool_failed"}
  * error_reason is null/absent for successful actions and user rejections.
+ * model_usage is an additive snapshot event. Hosts must replace by attempt_id
+ * rather than sum revisions, and must ignore event types they do not know.
  */
 int32_t mako_poll_event(MakoRun *run,
                         uint8_t *out_buf,
@@ -446,8 +451,9 @@ int32_t mako_queue_snapshot(MakoEngine *engine,
  * Project a stable conversation page from TaskMemo facts as UTF-8 JSON.
  * after_cursor is an exclusive journal sequence (0 starts at the beginning),
  * never an event-poll sequence. limit must be in 1..=1000. The response is:
- * {"items":[...],"next_cursor":N,"has_more":bool}. Items are tagged
- * user/assistant/tool/terminal. Tool items carry their durable DetailRef.
+ * {"items":[...],"next_cursor":N,"has_more":bool,"usage":{...}}. Items are
+ * tagged user/assistant/tool/terminal. Tool items carry their durable
+ * DetailRef. usage is optional and contains task/per-run provider totals.
  * Buffer-too-small follows mako_queue_snapshot.
  */
 int32_t mako_conversation_page(MakoEngine *engine,

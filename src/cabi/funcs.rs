@@ -14,7 +14,7 @@ use crate::{
     assemble_with, ApprovalMode, AssembledCapabilities, CapabilitySpec, Decision, Engine,
     EngineConfig, HostToolPoll, McpConnector, McpServerSpec, ModelClient, ModelContextProfile,
     OpenAiClient, ReasoningEffortSupport, RunOptions, RunStatus, SimpleToolPolicy, StdioConnector,
-    ToolEffect, ToolPolicy, ToolRegistry,
+    ToolEffect, ToolPolicy, ToolRegistry, UsageReporting,
 };
 
 use super::errors::*;
@@ -53,6 +53,8 @@ pub(super) struct CabiConfig {
     image_support: bool,
     #[serde(default)]
     reasoning_effort_support: Option<String>,
+    #[serde(default)]
+    usage_reporting: Option<String>,
     #[serde(default)]
     context_profile: Option<ModelContextProfile>,
     #[serde(default)]
@@ -341,9 +343,19 @@ fn build_parts(
             )))
         }
     };
+    let usage_reporting = match config.usage_reporting.as_deref() {
+        None | Some("passive") => UsageReporting::Passive,
+        Some("stream_include_usage") => UsageReporting::StreamIncludeUsage,
+        Some(value) => {
+            return Err(CabiError::invalid(format!(
+                "config.usage_reporting must be passive or stream_include_usage, got `{value}`"
+            )))
+        }
+    };
     let client = OpenAiClient::new(config.base_url.clone(), api_key, config.model.clone())
         .with_image_support(config.image_support)
         .with_reasoning_effort_support(reasoning_effort_support)
+        .with_usage_reporting(usage_reporting)
         .with_context_profiles(
             config.context_profile.clone().unwrap_or_default(),
             config.model_context_profiles.clone(),

@@ -386,7 +386,7 @@ int32_t mako_conversation_page(
 
 分页游标始终单调推进到已经扫描的 journal seq；即使中间只有内部事实，也不会让宿主反复扫描。投影不写回 TaskMemo、不进入 export payload、不成为第二份可漂移日志；export/load 后对同一 journal 必须得到相同 items 和 cursor。
 
-## 13. 模型 token usage 事实与实时事件（待实现 review）
+## 13. 模型 token usage 事实与实时事件（已实现）
 
 ### 13.1 当前缺口与责任边界
 

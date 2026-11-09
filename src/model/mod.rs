@@ -100,6 +100,29 @@ pub struct ModelReply {
     pub tool_calls: Vec<ToolCall>,
 }
 
+/// Provider-reported usage for one physical model request. Missing fields stay
+/// unknown; zero is meaningful only when the provider explicitly reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub total_tokens: Option<u64>,
+    #[serde(default)]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_output_tokens: Option<u64>,
+}
+
+/// Receives cumulative provider usage snapshots during a physical request.
+/// Implementations may durably persist the snapshot and reject it on failure.
+pub trait ModelUsageObserver: Send {
+    fn on_usage(&mut self, usage: ModelUsage, provider_usage_final: bool)
+        -> Result<(), ModelError>;
+}
+
 /// Host-requested model settings for one run. Endpoint and credentials remain
 /// properties of the engine's model client and cannot be overridden here.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +248,9 @@ pub enum ModelError {
     #[error("unsupported model parameter: {0}")]
     UnsupportedParameter(String),
 
+    #[error("provider rejected stream usage reporting: {0}")]
+    UsageCapability(String),
+
     #[error("image was not resolved before reaching the model client")]
     UnresolvedImage,
 
@@ -239,7 +265,9 @@ impl ModelError {
             Self::Timeout => ErrorReason::Timeout,
             Self::Http { status, body } => classify_http(*status, body),
             Self::Request(message) => classify_transport(message),
-            Self::UnsupportedParameter(_) => ErrorReason::UnsupportedParam,
+            Self::UnsupportedParameter(_) | Self::UsageCapability(_) => {
+                ErrorReason::UnsupportedParam
+            }
             Self::Protocol(_)
             | Self::UnsupportedImages
             | Self::UnresolvedImage
@@ -256,6 +284,12 @@ impl ModelError {
             Self::Http { status, .. } => Some(*status),
             _ => None,
         }
+    }
+
+    /// Usage-capability rejection is never retried without the declared flag:
+    /// doing so would create an unrequested second billable attempt.
+    pub fn allows_stream_fallback(&self) -> bool {
+        !matches!(self, Self::UsageCapability(_))
     }
 }
 
@@ -375,6 +409,18 @@ pub trait ModelClient: Send + Sync {
         self.chat(messages, tools).await
     }
 
+    /// Observer-aware request entry point. The default preserves existing
+    /// custom clients by delegating to their options-aware implementation.
+    async fn chat_with_usage(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        options: &ResolvedRunOptions,
+        _observer: &mut dyn ModelUsageObserver,
+    ) -> Result<ModelReply, ModelError> {
+        self.chat_with_options(messages, tools, options).await
+    }
+
     fn estimate_request(
         &self,
         messages: &[Message],
@@ -432,6 +478,20 @@ pub trait ModelClient: Send + Sync {
         _options: &ResolvedRunOptions,
     ) -> Result<ModelReply, ModelError> {
         self.chat_stream(messages, tools, sink).await
+    }
+
+    /// Streaming observer-aware entry point. Text and usage are independent:
+    /// providers may report usage in a final chunk with no choices or text.
+    async fn chat_stream_with_usage(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        sink: &mut dyn DeltaSink,
+        options: &ResolvedRunOptions,
+        _observer: &mut dyn ModelUsageObserver,
+    ) -> Result<ModelReply, ModelError> {
+        self.chat_stream_with_options(messages, tools, sink, options)
+            .await
     }
 
     /// Whether this client supports true incremental streaming. When false the

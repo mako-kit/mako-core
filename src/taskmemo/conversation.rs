@@ -8,6 +8,7 @@ use crate::event::RunStatus;
 use crate::taskmemo::detailbook::DetailRef;
 use crate::taskmemo::taskline::{Journaled, PartialDetail, TaskEvent};
 use crate::taskmemo::types::{ImageSource, ToolCall};
+use crate::taskmemo::usage::{project_usage, TaskUsageView, UsageProjectionError};
 
 pub const MAX_CONVERSATION_PAGE_ITEMS: usize = 1_000;
 
@@ -18,6 +19,8 @@ pub struct ConversationPage {
     pub next_cursor: u64,
     /// True when journal facts remain after `next_cursor`.
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TaskUsageView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,7 +76,7 @@ pub(crate) fn project_conversation(
     entries: &[Journaled],
     after_cursor: u64,
     limit: usize,
-) -> ConversationPage {
+) -> Result<ConversationPage, UsageProjectionError> {
     let mut state = ProjectionState::default();
     let mut items = Vec::with_capacity(limit.min(entries.len()));
     let mut next_cursor = after_cursor;
@@ -97,11 +100,12 @@ pub(crate) fn project_conversation(
     }
 
     let has_more = stopped_at_limit && entries.iter().any(|entry| entry.seq > next_cursor);
-    ConversationPage {
+    Ok(ConversationPage {
         items,
         next_cursor,
         has_more,
-    }
+        usage: project_usage(entries)?,
+    })
 }
 
 fn project_entry(entry: &Journaled, state: &mut ProjectionState) -> Option<ConversationItem> {
@@ -198,6 +202,7 @@ fn project_entry(entry: &Journaled, state: &mut ProjectionState) -> Option<Conve
         TaskEvent::ConfirmationDecision { .. }
         | TaskEvent::EscapeHatchUsed { .. }
         | TaskEvent::RequestSnapshot { .. }
+        | TaskEvent::ModelUsageSnapshot { .. }
         | TaskEvent::ContextCompacted { .. }
         | TaskEvent::ContextCompactionFailed { .. }
         | TaskEvent::ToolExecutionStarted { .. } => None,
@@ -296,7 +301,7 @@ mod tests {
             ),
         ];
 
-        let page = project_conversation(&entries, 0, 100);
+        let page = project_conversation(&entries, 0, 100).unwrap();
         assert_eq!(page.next_cursor, 10);
         assert!(!page.has_more);
         assert_eq!(page.items.len(), 6);
@@ -371,17 +376,17 @@ mod tests {
             ),
         ];
 
-        let first = project_conversation(&entries, 0, 2);
+        let first = project_conversation(&entries, 0, 2).unwrap();
         assert_eq!(first.items.len(), 2);
         assert_eq!(first.next_cursor, 3);
         assert!(first.has_more);
 
-        let second = project_conversation(&entries, first.next_cursor, 2);
+        let second = project_conversation(&entries, first.next_cursor, 2).unwrap();
         assert_eq!(second.items.len(), 1);
         assert_eq!(second.next_cursor, 5);
         assert!(!second.has_more);
 
-        let caught_up = project_conversation(&entries, second.next_cursor, 2);
+        let caught_up = project_conversation(&entries, second.next_cursor, 2).unwrap();
         assert!(caught_up.items.is_empty());
         assert_eq!(caught_up.next_cursor, 5);
         assert!(!caught_up.has_more);

@@ -22,9 +22,10 @@ pub use engine::{
 };
 pub use event::{Decision, ErrorReason, Event, EventEnvelope, RunStatus};
 pub use model::{
-    openai::{OpenAiClient, ReasoningEffortSupport},
-    Message, ModelClient, ModelContextProfile, ModelError, ModelReply, ReasoningEffort,
-    ReasoningRequest, ResolvedRunOptions, RunOptions, TokenEstimate,
+    openai::{OpenAiClient, ReasoningEffortSupport, UsageReporting},
+    Message, ModelClient, ModelContextProfile, ModelError, ModelReply, ModelUsage,
+    ModelUsageObserver, ReasoningEffort, ReasoningRequest, ResolvedRunOptions, RunOptions,
+    TokenEstimate,
 };
 pub use taskmemo::conversation::{ConversationItem, ConversationPage, MAX_CONVERSATION_PAGE_ITEMS};
 pub use taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
@@ -33,8 +34,12 @@ pub use taskmemo::envelope::{
     TaskMemoPayload, SCHEMA_VERSION,
 };
 pub use taskmemo::taskline::{
-    ActionRecord, FsTaskLine, Journaled, PartialDetail, ReplayReport, SeqRange, TaskEvent,
-    TaskLine, TaskLineError, TaskLineWarning, TaskView,
+    ActionRecord, FsTaskLine, Journaled, ModelAttemptState, ModelRequestPurpose,
+    ModelUsageSnapshot, PartialDetail, ReplayReport, SeqRange, TaskEvent, TaskLine, TaskLineError,
+    TaskLineWarning, TaskView,
+};
+pub use taskmemo::usage::{
+    ModelUsageTotals, RunUsageTotal, TaskUsageView, UsageProjectionError, UsageTotal,
 };
 pub use taskmemo::{ContentBlock, ImageError, ImageSource, LoadError, TaskInput, ToolCall};
 pub use tools::host::{HostToolBroker, HostToolError, HostToolPoll};

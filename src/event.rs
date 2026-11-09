@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::taskmemo::detailbook::DetailRef;
+use crate::taskmemo::taskline::{ModelAttemptState, ModelRequestPurpose};
+use crate::taskmemo::usage::ModelUsageTotals;
+use crate::ModelUsage;
 
 /// Host-facing event plus the run identity and a monotonically increasing
 /// sequence number. The sequence is used by the host for deduplication and
@@ -36,6 +39,23 @@ pub enum Event {
     /// streamed (model output is non-deterministic), so the host clears its
     /// streamed preview and re-renders from the subsequent `Text`.
     StreamReset,
+    ModelUsage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<u32>,
+        request_id: String,
+        attempt_id: String,
+        attempt_index: u32,
+        purpose: ModelRequestPurpose,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        state: ModelAttemptState,
+        revision: u32,
+        provider_usage_final: bool,
+        restored: bool,
+        usage: ModelUsage,
+        run_total: Box<ModelUsageTotals>,
+        task_total: Box<ModelUsageTotals>,
+    },
     ActionRequest {
         call_id: String,
         tool: String,

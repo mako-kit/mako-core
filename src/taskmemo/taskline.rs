@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::event::{Decision, RunStatus};
-use crate::model::{Message, ResolvedRunOptions};
+use crate::model::{Message, ModelUsage, ResolvedRunOptions};
 use crate::taskmemo::detailbook::DetailRef;
 use crate::taskmemo::types::{ImageSource, ToolCall};
 use crate::tools::ToolEffect;
@@ -40,6 +40,41 @@ pub struct SeqRange {
 pub struct Journaled {
     pub seq: u64,
     pub event: TaskEvent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRequestPurpose {
+    Advance,
+    Compaction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelAttemptState {
+    InProgress,
+    Succeeded,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+/// Latest-known cumulative provider usage for one physical transport attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsageSnapshot {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u32>,
+    pub request_id: String,
+    pub attempt_id: String,
+    pub attempt_index: u32,
+    pub purpose: ModelRequestPurpose,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub state: ModelAttemptState,
+    pub revision: u32,
+    pub provider_usage_final: bool,
+    pub usage: ModelUsage,
 }
 
 /// Facts that belong to the task line.
@@ -100,11 +135,17 @@ pub enum TaskEvent {
     RequestSnapshot {
         run_id: String,
         turn_id: u32,
+        #[serde(default)]
+        request_id: String,
         source_upto_seq: u64,
         request_sha256: String,
         messages: Vec<Message>,
         tools: Vec<ToolSpec>,
         run_options: ResolvedRunOptions,
+    },
+    ModelUsageSnapshot {
+        #[serde(flatten)]
+        snapshot: ModelUsageSnapshot,
     },
     ContextCompacted {
         version: u32,
@@ -211,6 +252,7 @@ impl TaskView {
                 | TaskEvent::Steered { .. }
                 | TaskEvent::EscapeHatchUsed { .. }
                 | TaskEvent::RequestSnapshot { .. }
+                | TaskEvent::ModelUsageSnapshot { .. }
                 | TaskEvent::ContextCompacted { .. }
                 | TaskEvent::ContextCompactionFailed { .. }
                 | TaskEvent::ToolExecutionStarted { .. } => {}

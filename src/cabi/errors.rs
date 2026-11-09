@@ -86,9 +86,10 @@ impl CabiError {
             | EngineError::Image(_)
             | EngineError::Load(_)
             | EngineError::HostToolsInvalid(_) => Self::invalid(message),
-            EngineError::TaskLine(_) | EngineError::Detail(_) | EngineError::Io { .. } => {
-                Self::internal(message)
-            }
+            EngineError::TaskLine(_)
+            | EngineError::Detail(_)
+            | EngineError::Usage(_)
+            | EngineError::Io { .. } => Self::internal(message),
         }
     }
 
