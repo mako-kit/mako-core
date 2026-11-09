@@ -385,3 +385,123 @@ int32_t mako_conversation_page(
 `after_cursor` 是独占的 journal seq，0 表示从头读取，绝不是进程重启后会重置的 runtime event seq；`limit` 必须在 1..=1000。返回 JSON 为 `{"items":[...],"next_cursor":N,"has_more":bool}`，item 只包含 `user / assistant / tool / terminal` 四类。user 覆盖 RunStarted goal 与 Steered，assistant 保留 text/tool calls 且不重复 FinalAnswer，tool 保留 DetailRef、partial/error 与关联工具名，terminal 来自 RunFinished。审批、request snapshot、compaction、dispatch marker 等内部事实不直接进入对话。
 
 分页游标始终单调推进到已经扫描的 journal seq；即使中间只有内部事实，也不会让宿主反复扫描。投影不写回 TaskMemo、不进入 export payload、不成为第二份可漂移日志；export/load 后对同一 journal 必须得到相同 items 和 cursor。
+
+## 13. 模型 token usage 事实与实时事件（待实现 review）
+
+### 13.1 当前缺口与责任边界
+
+当前 `ModelReply` 只有 text/tool calls；OpenAI-compatible 的非流式 `ChatResponse` 和流式 `StreamChunk` 都不解析 `usage`，流式请求也不声明 `stream_options.include_usage`。因此 usage-only 尾块会以空 choices 被跳过，engine/event/TaskMemo 均没有实际 token 消耗事实。`TokenEstimate` 只服务 Working View 的上下文硬预算，是带 uncertainty 的保守估算，**不得**冒充 provider 实际计费或消耗。
+
+本增量只建立一条共享事实链：model adapter 接收 provider usage → engine 关联逻辑请求与物理 attempt、持久化完整 snapshot → 通过既有 event poll 给 Qt/Flutter/Go → 宿主展示。core 不内置模型价目表、币种、汇率或费用 UI；费用由宿主按 model/provider/account 的外部价格配置计算。以下三个概念保持分离：
+
+- **token 总消耗**：provider 对实际物理请求报告的 usage，可能缺失或不完整；
+- **当前上下文占用**：发送前的 `TokenEstimate` / profile budget，用于防超窗，不是账单事实；
+- **费用**：宿主根据价格表对 usage 的派生值，不进入 TaskMemo 事实。
+
+### 13.2 标准化 usage 与 unknown 语义
+
+```rust
+struct ModelUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    reasoning_output_tokens: Option<u64>,
+}
+
+struct UsageTotal {
+    value: Option<u64>, // 已知 attempt 的和；没有任何已知值时为 None
+    complete: bool,    // 所有纳入 attempt 都有该字段的 provider-final 值
+}
+```
+
+每个字段只保存 provider 明确报告的值：未报告就是 `None`，不得填 0，不从字符数、UTF-8 bytes、TextDelta 数量、input/output 之和或 tokenizer 估算补造。provider 报了 0 才能保存 `Some(0)`。`total_tokens` 保留 provider 自己报告的 total；即使 input/output 都已知，也不替 provider 合成缺失 total。
+
+`cached_input_tokens` 是 `input_tokens` 的子集，`reasoning_output_tokens` 是 `output_tokens` 的子集；二者用于拆分展示，绝不能再次加到 input/output/total 上。provider 只给子集而没给父项时仍按事实传递，父项保持 unknown。各字段独立累计：一个 run 有部分 attempt 缺字段时，`UsageTotal.value` 可显示已知小计，但 `complete=false`，不能把小计标成完整总量；没有 attempt 或没有任何已知值时必须返回 `{"value":null,"complete":false}`，不能显示完整的零消耗。
+
+### 13.3 逻辑请求、物理 attempt 与幂等累计
+
+每次 engine 准备一次模型推进或内部摘要时生成稳定 `request_id`；每次真正发 HTTP 请求前生成新的 `attempt_id` 和从 1 开始的 `attempt_index`。stream 失败后的 non-stream fallback 与原 stream 共享 `request_id`，但必须是不同 attempt；两个物理请求都可能产生消耗，不能互相覆盖。普通推进与上下文摘要用 `purpose=advance|compaction` 区分，二者都计入 run/task 总量。
+
+TaskLine 使用一种重复 snapshot 事实，而不是 token delta：
+
+```rust
+ModelUsageSnapshot {
+    run_id: String,
+    turn_id: Option<u32>,
+    request_id: String,
+    attempt_id: String,
+    attempt_index: u32,
+    purpose: ModelRequestPurpose, // advance | compaction
+    model: Option<String>,
+    state: ModelAttemptState,     // in_progress | succeeded | failed | cancelled | timed_out
+    revision: u32,
+    provider_usage_final: bool,
+    usage: ModelUsage,
+}
+```
+
+同一 attempt 的每条记录都是截至该 revision 的**完整累计 snapshot**，不是增量。replay 按 `(attempt_id, revision, journal_seq)` 取最新 snapshot，再跨 attempt 求和；host 收到多次事件也必须按 attempt 替换，不能把每块累计值重复相加。所有已开始的物理 attempt 都纳入总量，不因 succeeded/failed/cancelled 而丢弃；存在 in-progress attempt、缺少 provider-final usage 或某字段未报告时，该字段的 aggregate `complete=false`。attempt 开始前先 append/fsync revision 1 的全 unknown `in_progress` snapshot；usage 更新和终态各 append 新 revision。正常推进的 `RequestSnapshot` 追加带 default 的 `request_id` 以关联审计请求，usage snapshot 自身保存 run/turn/request/attempt；compaction 没有对外 request snapshot 时仍用独立 request id 和 purpose 记录。新增 journal event 时 envelope schema 从 4 bump 到 5，新 reader 继续接受 1..=5，旧 reader 对 schema 5 明确拒绝。
+
+取消、timeout、断流或失败时，engine 用最近一次已知 usage 写 terminal snapshot。没有 provider-final usage 就保持 `provider_usage_final=false`；已收到的字段保留，没收到的字段仍是 None。成功响应也可能完全没有 usage，此时 state 是 succeeded，但 usage 仍 unknown/incomplete，不能显示零消耗。持久化失败继续遵守 writer poison/fail-closed，不先向宿主发布未落盘的 usage。
+
+### 13.4 ModelClient 兼容接缝与 provider 时序
+
+不把 usage 直接加进公开 `ModelReply` 字面量，避免让既有 custom `ModelClient` 源码因缺字段失去兼容。`ModelClient` 追加带默认实现的 observer-aware 方法；默认委托既有 `chat_with_options` / `chat_stream_with_options` 且不报告 usage。OpenAI adapter 覆盖新方法，通过 `ModelUsageObserver` 上报 provider 的累计 snapshot；engine observer 负责附加 request/attempt id、持久化和发事件。
+
+OpenAI 非流式从顶层 `usage` 读取最终 snapshot，并把 `prompt_tokens/completion_tokens` 规范化为 input/output；流式必须接受 `choices=[]` 且只带 usage 的尾块。收到 provider usage 的当时就上报，不等宿主按 TextDelta 猜测。若 provider 只在流尾返回 usage，UI 只能在流尾得到准确更新；core 不承诺逐 token 计数。若 provider 发送多次累计 usage，revision 递增、latest-wins，不能逐块求和。
+
+流式 usage 请求采用显式 capability，不做探测重试：
+
+- `usage_reporting=passive`（默认）：不修改请求，只解析 endpoint 自愿返回的 usage；
+- `usage_reporting=stream_include_usage`：宿主确认兼容后才发送 `stream_options:{"include_usage":true}`；
+- 不提供“先带参数，400 后悄悄去参重试”的 auto 模式。声明 supported 但 endpoint 明确拒绝 `stream_options/include_usage` 时映射专用的 non-fallback usage capability error（wire reason 仍可用 `unsupported_param`），记录 failed attempt，不因为 telemetry 参数再发一次模型请求；不能让现有“内容流失败后 non-stream fallback”吞掉这个错误。
+
+usage 缺失本身不触发 retry，也不改变既有 tool/副作用执行。现有 stream 内容失败 → non-stream fallback 仍是两个明确 attempt；若第一次 attempt 已有 usage 就照实累计。取消和 timeout 不为补 usage 发额外请求。
+
+### 13.5 宿主事件、恢复与 ABI 兼容
+
+沿用 `mako_poll_event`，不为 usage 新增 C 函数。追加 JSON event `type=model_usage`：
+
+```json
+{
+  "type": "model_usage",
+  "request_id": "uuid",
+  "attempt_id": "uuid",
+  "attempt_index": 1,
+  "purpose": "advance",
+  "model": "provider-model",
+  "state": "succeeded",
+  "revision": 2,
+  "provider_usage_final": true,
+  "restored": false,
+  "usage": {
+    "input_tokens": 120,
+    "output_tokens": 18,
+    "total_tokens": 138,
+    "cached_input_tokens": null,
+    "reasoning_output_tokens": null
+  },
+  "run_total": {"input_tokens":{"value":120,"complete":true}},
+  "task_total": {"input_tokens":{"value":120,"complete":true}}
+}
+```
+
+event 是 attempt/run/task 的 snapshot，不是 delta；`EventEnvelope.seq` 仍只用于当前进程事件队列去重，跨重启的事实键是 attempt id + revision + journal seq。每次 append 成功后才 emit。正常 live event 带 `restored=false`；resume 在任何新 attempt 前，按 journal 顺序为当前 run 的每个 attempt 重发其 latest snapshot，并标记 `restored=true`。宿主仍按 attempt key 替换，因此 restored snapshot 不会重复累计。终态任务没有 run stream 时，既有 `mako_conversation_page` 响应追加可选顶层 `usage` view，宿主用同一投影恢复 task/per-run totals，不解析原始 TaskLine，也不另存第二份账本。
+
+现有 28 个 C ABI 符号和签名不变。event taxonomy 做 additive minor 演进：新 core + 旧宿主必须按 `type` 分发并忽略未知 event；若某宿主当前对未知 type fail closed，升级 core 前必须先发布 unknown-event fallback。旧 core 不会发送 `model_usage`，新宿主将其视为 usage unavailable。conversation JSON 的新 `usage` 字段同样可选，旧消费者忽略未知字段。usage 不包含 API key、Authorization、prompt、response 正文或价格。
+
+### 13.6 最小实现与验收边界
+
+实现只改 model usage contract、OpenAI-compatible 解析、engine attempt ledger、TaskMemo snapshot/event 与既有 C JSON 转发；不顺带实施 MA-009/010/011/013，不实现 readiness wait，不改工具 dispatch、移动制品格式或宿主价格 UI。单独本地提交，至少验证：
+
+- fake provider 非流式 final usage 与流式 usage-only 尾块；choices 为空也不丢 usage；
+- 同一 attempt 多个累计 snapshot latest-wins，stream fallback 的多个 attempt 分别累计且不重复；
+- 同一 run 多次 advance + compaction 按 purpose 区分，run/task totals 正确；
+- usage 完全缺失、字段部分缺失、provider 显式 0 的三种语义；cache/reasoning 子集不二次加总；
+- 取消、timeout、断流、失败在无 final usage 时保留已知小计并标 incomplete；不为补 usage 重试；
+- export/load/resume 后 attempt revision、run/task totals 不重复、不归零，conversation usage view 一致；
+- `passive` 不发送 stream_options；显式 include_usage 的拒绝不自动去参重试；
+- 旧 custom ModelClient 继续编译，旧 C consumer 忽略新增 event/字段，ABI manifest 仍精确为 28 个符号。
+
+测试只用 fake client/loopback provider，不调用付费模型，不截图录屏；review 放行前不改 runtime。
