@@ -1,6 +1,6 @@
 # mako-core 宿主工具接缝
 
-> 状态：宿主工具接缝已在 `d5f7ae3` 落地；第 9 节的“纯 core + 系统适配包”拆分已实现；第 10、11 节各追加两个入口，当前 C ABI 为 27 个符号。本文不承载 CAD/CAM、工程或设备业务。
+> 状态：宿主工具接缝已在 `d5f7ae3` 落地；第 9 节的“纯 core + 系统适配包”拆分已实现；第 10、11 节各追加两个入口，第 12 节追加 conversation projection，当前 C ABI 为 28 个符号。本文不承载 CAD/CAM、工程或设备业务。
 
 ## 1. 场景与范围
 
@@ -21,7 +21,7 @@ Cavo 的 Qt 宿主在本地调用 `mako-core`：同一任务支持模型流式�
 | 项目 | `d5f7ae3` 现状 | 后续拆分约束 |
 | --- | --- | --- |
 | 工具抽象 | `Tool` 提供 spec/effect/execution/async execute，`HostTool` 复用 registry 和循环 | 保留通用契约，不造第二套循环 |
-| C ABI | 27 个符号已冻结；core 不回调宿主，事件和宿主请求都只拉取 | 拆分不得改名、改签名或改变 register/poll/complete 语义 |
+| C ABI | 28 个符号已冻结；core 不回调宿主，事件和宿主请求都只拉取 | 拆分不得改名、改签名或改变 register/poll/complete 语义 |
 | 模型交互 | OpenAI-compatible client 已支持流式文本和显式图片能力 | 直接复用 |
 | 多轮与取消 | submit/continue/resume/steer/queue/cancel 已闭环，取消会传到待执行宿主请求 | 直接复用 |
 | 内置执行 | `d5f7ae3` 中 read/write/http/shell 依 effect 走进程内或 `mako-worker`；平台选择集中在 tools/sandbox | 第 9 节将其整体迁到 `mako-system-tools`；Cavo 始终关闭内置工具，外部能力走 `mako-tools` |
@@ -54,7 +54,7 @@ Qt core bridge thread
 
 ### 4.1 追加符号
 
-名称已由 `tests/abi_manifest.rs` 锁定；全部 27 个符号不得改签名、改返回值或改语义。
+名称已由 `tests/abi_manifest.rs` 锁定；全部 28 个符号不得改签名、改返回值或改语义。
 
 ```c
 int32_t mako_register_host_tools(
@@ -187,7 +187,7 @@ core 在实际派发前 fsync `ToolExecutionStarted`。崩溃、取消或超时�
 
 验收以 fake host executor 完成，不依赖 Qt、真实模型、shell 或 stdio 子进程：
 
-- 27 个 C ABI 符号及已有 C ABI 测试不回归；`d5f7ae3` 的当前实现中，`builtin_tools` 缺省仍得到当前平台默认工具集。
+- 28 个 C ABI 符号及已有 C ABI 测试不回归；`d5f7ae3` 的当前实现中，`builtin_tools` 缺省仍得到当前平台默认工具集。
 - 注册 2 个 fake 工具后，模型能看到清单；重复名/坏 schema/运行后注册均原子失败。
 - `poll_host_tool -> async complete -> action_result -> 下一次模型调用` 跑通，content/summary/error 保真，BUFFER_TOO_SMALL 重试不丢请求。
 - 宿主工具等待期间 `text_delta`、普通 event poll 和 Qt 线程不被阻塞；同一任务连续 submit/continue 及图片输入不回归。
@@ -208,7 +208,7 @@ core 在实际派发前 fsync `ToolExecutionStarted`。崩溃、取消或超时�
 
 ### 9.1 边界与依赖方向
 
-`mako-core` 只保留平台无关的 agent 大脑：模型循环、上下文、事件、持久化，通用 `Tool` / registry / host broker 契约，通用 timeout/cancel/result-size 限制，可注入的 allow/confirm policy，以及追加演进后冻结的 27-symbol C ABI。core 不理解参数中的 path、URL、IP、credential，也不识别 CAD/CAM/IoT 领域；宿主才是实际能力和安全边界的所有者。
+`mako-core` 只保留平台无关的 agent 大脑：模型循环、上下文、事件、持久化，通用 `Tool` / registry / host broker 契约，通用 timeout/cancel/result-size 限制，可注入的 allow/confirm policy，以及追加演进后冻结的 28-symbol C ABI。core 不理解参数中的 path、URL、IP、credential，也不识别 CAD/CAM/IoT 领域；宿主才是实际能力和安全边界的所有者。
 
 以下能力整体迁出 core：`read_file`、`write_file`、`http_request`、`shell`，OS sandbox，worker 的发现/启动/协议/执行，路径/IP/credential 专用约束，以及消费这些能力的二进制。MCP 保持 core 中的 opt-in 兼容能力，本次不重写；Cavo 本地能力继续直接使用 host broker，不经 MCP stdio。
 
@@ -298,7 +298,7 @@ cargo test -p mako-system-tools
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-`c_abi_consumer_smoke` 必须实际编译一个包含 `include/mako_core.h` 的最小 C consumer，链接/加载生成的 cdylib，并验证 27 个冻结符号可达、显式 key create 与 run-options 入口可用，以及 `builtin_tools=false -> register fake host manifest` 可用；不得依赖真实模型、外部网络、截图或录屏。该 smoke 同时覆盖 `builtin_tools=true` 和旧系统字段的明确拒绝。
+`c_abi_consumer_smoke` 必须实际编译一个包含 `include/mako_core.h` 的最小 C consumer，链接/加载生成的 cdylib，并验证 28 个冻结符号可达、显式 key create、run-options 与 conversation page 入口可用，以及 `builtin_tools=false -> register fake host manifest` 可用；不得依赖真实模型、外部网络、截图或录屏。该 smoke 同时覆盖 `builtin_tools=true` 和旧系统字段的明确拒绝。
 
 依赖门禁还要确认：`mako-core` 不依赖 `mako-system-tools`，不再直接依赖 `ipnet` / `libc`，adapter 到 core 只有单向边；根 workspace 的 `default-members=["."]` 保证现有 `cargo build --release` 只构建 pure core cdylib，`cargo build -p mako-system-tools --bin mako-worker` 才显式构建 worker。外部 CLI 在其仓内另行运行现有 build/test，确保只切换 adapter import 和配置。未在 iOS/Android target 上实际编译前，不宣称支持这些平台。
 
@@ -325,7 +325,7 @@ int32_t mako_load_with_api_key(
 
 key 只属于 model transport：不得写入 config、prompt、事件、日志、工具请求/结果、TaskMemo/export 或诊断。`OpenAiClient` 的 `Debug` 固定显示 `[REDACTED]`，流式与非流式路径在 provider body、协议或 transport 错误离开 client 前按当前 engine 的完整 key 做精确替换。这里不承诺内存零化。
 
-验收只使用 loopback fake model endpoint：并发 create/load 两个 engine 后核对各自 Authorization header，修改调用方原 key buffer 后仍保持正确；同时核对 request body、事件和 export 不含 key。显式凭证提交完成时 ABI 为 25 个符号；第 11 节追加后全局 manifest 为 27 个。C consumer 至少实际调用一次显式-key create；不调用真实或付费模型服务。
+验收只使用 loopback fake model endpoint：并发 create/load 两个 engine 后核对各自 Authorization header，修改调用方原 key buffer 后仍保持正确；同时核对 request body、事件和 export 不含 key。显式凭证提交完成时 ABI 为 25 个符号；第 11 节追加后为 27 个，第 12 节再追加为 28 个。C consumer 至少实际调用一次显式-key create；不调用真实或付费模型服务。
 
 ## 11. Per-run model 与 reasoning effort
 
@@ -368,4 +368,20 @@ export/load 保留该记录，resume 先让当前 adapter 重新验证记录的�
 - RunStarted、export/load/resume 保留解析值，旧 journal 缺字段按 legacy 默认读取；
 - unknown/unsupported 在 transport 前明确失败，provider 拒绝映射 `unsupported_param`；
 - queue 在入队时快照解析后的选择；
-- 旧 Rust trait 实现、旧 C ABI 与旧 journal 不回归；header、manifest 和 C consumer 精确覆盖 27 个符号。
+- 旧 Rust trait 实现、旧 C ABI 与旧 journal 不回归；header、manifest 和 C consumer 精确覆盖 28 个符号。
+
+## 12. TaskMemo conversation 投影
+
+core 从 append-only TaskLine 派生唯一 conversation projection；宿主不得另存第二份事实 transcript。Rust 使用 `Engine::conversation(after_cursor, limit)`，C ABI 追加第 28 个符号 `mako_conversation_page`，既有 27 个签名与语义不变：
+
+```c
+int32_t mako_conversation_page(
+    MakoEngine *engine,
+    uint64_t after_cursor,
+    uint32_t limit,
+    uint8_t *out_buf, size_t out_cap, size_t *out_len);
+```
+
+`after_cursor` 是独占的 journal seq，0 表示从头读取，绝不是进程重启后会重置的 runtime event seq；`limit` 必须在 1..=1000。返回 JSON 为 `{"items":[...],"next_cursor":N,"has_more":bool}`，item 只包含 `user / assistant / tool / terminal` 四类。user 覆盖 RunStarted goal 与 Steered，assistant 保留 text/tool calls 且不重复 FinalAnswer，tool 保留 DetailRef、partial/error 与关联工具名，terminal 来自 RunFinished。审批、request snapshot、compaction、dispatch marker 等内部事实不直接进入对话。
+
+分页游标始终单调推进到已经扫描的 journal seq；即使中间只有内部事实，也不会让宿主反复扫描。投影不写回 TaskMemo、不进入 export payload、不成为第二份可漂移日志；export/load 后对同一 journal 必须得到相同 items 和 cursor。

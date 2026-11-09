@@ -12,9 +12,9 @@ use std::path::Path;
 
 use mako_core::cabi::{
     mako_cancel, mako_cancel_queued, mako_complete_host_tool, mako_continue_task,
-    mako_continue_task_input, mako_continue_task_input_with_options, mako_decide,
-    mako_engine_create, mako_engine_create_with_api_key, mako_engine_destroy, mako_enqueue,
-    mako_export, mako_last_error, mako_load, mako_load_with_api_key, mako_next_run,
+    mako_continue_task_input, mako_continue_task_input_with_options, mako_conversation_page,
+    mako_decide, mako_engine_create, mako_engine_create_with_api_key, mako_engine_destroy,
+    mako_enqueue, mako_export, mako_last_error, mako_load, mako_load_with_api_key, mako_next_run,
     mako_poll_event, mako_poll_host_tool, mako_queue_snapshot, mako_register_host_tools,
     mako_resume, mako_run_destroy, mako_steer, mako_submit, mako_submit_input,
     mako_submit_input_with_options, mako_task_status,
@@ -27,6 +27,7 @@ const ABI_SYMBOLS: &[&str] = &[
     "mako_continue_task",
     "mako_continue_task_input",
     "mako_continue_task_input_with_options",
+    "mako_conversation_page",
     "mako_decide",
     "mako_engine_create",
     "mako_engine_create_with_api_key",
@@ -109,7 +110,7 @@ fn every_exported_function_is_no_mangle() {
 
 #[test]
 fn every_frozen_symbol_is_reachable_by_its_rust_path() {
-    let symbols: [*const (); 27] = [
+    let symbols: [*const (); 28] = [
         mako_engine_create as *const (),
         mako_engine_create_with_api_key as *const (),
         mako_load as *const (),
@@ -131,6 +132,7 @@ fn every_frozen_symbol_is_reachable_by_its_rust_path() {
         mako_enqueue as *const (),
         mako_cancel_queued as *const (),
         mako_queue_snapshot as *const (),
+        mako_conversation_page as *const (),
         mako_next_run as *const (),
         mako_export as *const (),
         mako_last_error as *const (),

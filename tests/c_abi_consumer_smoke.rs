@@ -19,7 +19,8 @@ static void *symbols[] = {
   (void *)&mako_cancel, (void *)&mako_cancel_queued,
   (void *)&mako_complete_host_tool, (void *)&mako_continue_task,
   (void *)&mako_continue_task_input,
-  (void *)&mako_continue_task_input_with_options, (void *)&mako_decide,
+  (void *)&mako_continue_task_input_with_options, (void *)&mako_conversation_page,
+  (void *)&mako_decide,
   (void *)&mako_engine_create, (void *)&mako_engine_create_with_api_key,
   (void *)&mako_engine_destroy,
   (void *)&mako_enqueue, (void *)&mako_export, (void *)&mako_last_error,
@@ -33,7 +34,7 @@ static void *symbols[] = {
 };
 
 int main(int argc, char **argv) {
-  if (argc != 2 || sizeof(symbols) / sizeof(symbols[0]) != 27) return 10;
+  if (argc != 2 || sizeof(symbols) / sizeof(symbols[0]) != 28) return 10;
   if (setenv("MAKO_API_KEY", "fake-local-key", 1) != 0) return 11;
   char config[4096];
   int written = snprintf(config, sizeof(config),
@@ -59,6 +60,9 @@ int main(int argc, char **argv) {
           engine, (const uint8_t *)"go", 2, NULL, 0,
           (const uint8_t *)run_options, sizeof(run_options) - 1,
           &run) != MAKO_ERR_INVALID_ARG || run != NULL) return 15;
+  size_t conversation_len = 0;
+  if (mako_conversation_page(engine, 0, 100, NULL, 0, &conversation_len) !=
+          MAKO_ERR_BUFFER_TOO_SMALL || conversation_len == 0) return 19;
   mako_engine_destroy(engine);
 
   engine = NULL;

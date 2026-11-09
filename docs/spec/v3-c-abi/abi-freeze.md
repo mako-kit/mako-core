@@ -17,7 +17,7 @@
   `mako_poll_host_tool()` 单独拉取。
 - 除 `mako_last_error()` 外所有函数不 panic 穿越 FFI：panic 转 `MAKO_ERR_PANIC` 并写 last_error。
 
-## 2. 符号表（27 个，v3 冻结 + v6/v8/host-tools/explicit-key/run-options 增量）
+## 2. 符号表（28 个，v3 冻结 + v6/v8/host-tools/explicit-key/run-options/conversation 增量）
 
 | # | 符号 | 签名 | 归属 |
 |---|------|------|------|
@@ -48,8 +48,9 @@
 | 25 | `mako_load_with_api_key` | `int32_t(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, MakoEngine**)` | explicit-key |
 | 26 | `mako_submit_input_with_options` | `int32_t(MakoEngine*, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, MakoRun**)` | run-options |
 | 27 | `mako_continue_task_input_with_options` | 同上 | run-options |
+| 28 | `mako_conversation_page` | `int32_t(MakoEngine*, uint64_t, uint32_t, uint8_t*, size_t, size_t*)` | conversation |
 
-缓冲区约定（poll / export / queue_snapshot / last_error）：缓冲区过小 → 不拷字节、
+缓冲区约定（poll / export / queue_snapshot / conversation_page / last_error）：缓冲区过小 → 不拷字节、
 `*out_len` 写所需长度、返回 BUFFER_TOO_SMALL；允许 `buf = NULL, cap = 0` 做长度查询。
 
 ## 3. 返回码（冻结值，不可重排）

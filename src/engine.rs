@@ -23,6 +23,9 @@ use crate::model::{
     ContentBlock, DeltaSink, ImageSource, Message, ModelClient, ModelError, ModelReply,
     ResolvedRunOptions, RunOptions,
 };
+use crate::taskmemo::conversation::{
+    project_conversation, ConversationPage, MAX_CONVERSATION_PAGE_ITEMS,
+};
 use crate::taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 use crate::taskmemo::envelope::{export_taskmemo, load_taskmemo, Envelope, EnvelopeError};
 use crate::taskmemo::taskline::{
@@ -509,6 +512,22 @@ impl Engine {
     pub fn task_view(&self) -> Result<TaskView, EngineError> {
         let entries = lock(&self.inner.taskline).replay()?;
         Ok(TaskView::from_journal(&entries))
+    }
+
+    /// Return a stable page derived from TaskLine facts. The cursor is an
+    /// exclusive journal sequence and remains valid across process restarts.
+    pub fn conversation(
+        &self,
+        after_cursor: u64,
+        limit: usize,
+    ) -> Result<ConversationPage, EngineError> {
+        if !(1..=MAX_CONVERSATION_PAGE_ITEMS).contains(&limit) {
+            return Err(EngineError::Config(format!(
+                "conversation limit must be in 1..={MAX_CONVERSATION_PAGE_ITEMS}"
+            )));
+        }
+        let entries = lock(&self.inner.taskline).replay()?;
+        Ok(project_conversation(&entries, after_cursor, limit))
     }
 
     pub async fn export(&self, upto_seq: Option<u64>) -> Result<Envelope, EngineError> {

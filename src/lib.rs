@@ -26,6 +26,7 @@ pub use model::{
     Message, ModelClient, ModelContextProfile, ModelError, ModelReply, ReasoningEffort,
     ReasoningRequest, ResolvedRunOptions, RunOptions, TokenEstimate,
 };
+pub use taskmemo::conversation::{ConversationItem, ConversationPage, MAX_CONVERSATION_PAGE_ITEMS};
 pub use taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 pub use taskmemo::envelope::{
     export_taskmemo, load_taskmemo, BlobEntry, Envelope, EnvelopeError, LoadedTaskMemo,

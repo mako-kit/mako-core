@@ -1399,6 +1399,62 @@ fn export_and_load_round_trip_through_the_c_abi() {
     mako_engine_destroy(loaded);
 }
 
+#[test]
+fn conversation_pages_use_stable_journal_cursors() {
+    let dir = TempDir::new().unwrap();
+    let model = ScriptModel::new(vec![ModelReply::text("answer")]);
+    let mut engine = cabi_engine(dir.path(), model, ToolRegistry::new());
+    let engine_ptr = &mut *engine as *mut MakoEngine;
+    let mut run = ptr::null_mut();
+    assert_eq!(
+        mako_submit(engine_ptr, b"question".as_ptr(), 8, &mut run),
+        MAKO_OK
+    );
+    let _events = drain_until_closed(run);
+    mako_run_destroy(run);
+
+    let mut len = 0usize;
+    assert_eq!(
+        mako_conversation_page(engine_ptr, 0, 0, ptr::null_mut(), 0, &mut len),
+        MAKO_ERR_INVALID_ARG
+    );
+
+    let mut cursor = 0u64;
+    let mut types = Vec::new();
+    loop {
+        assert_eq!(
+            mako_conversation_page(engine_ptr, cursor, 1, ptr::null_mut(), 0, &mut len),
+            MAKO_ERR_BUFFER_TOO_SMALL
+        );
+        let mut buffer = vec![0u8; len];
+        assert_eq!(
+            mako_conversation_page(
+                engine_ptr,
+                cursor,
+                1,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut len,
+            ),
+            MAKO_OK
+        );
+        let page: Value = serde_json::from_slice(&buffer[..len]).unwrap();
+        for item in page["items"].as_array().unwrap() {
+            types.push(item["type"].as_str().unwrap().to_owned());
+        }
+        let next = page["next_cursor"].as_u64().unwrap();
+        assert!(next >= cursor);
+        cursor = next;
+        if !page["has_more"].as_bool().unwrap() {
+            break;
+        }
+    }
+
+    assert_eq!(types, ["user", "assistant", "terminal"]);
+    assert_eq!(cursor, 6);
+    assert_eq!(engine.engine.conversation(0, 100).unwrap().next_cursor, 6);
+}
+
 fn image_running_taskdir(taskdir: &std::path::Path) -> crate::taskmemo::envelope::Envelope {
     let mut line = FsTaskLine::new(taskdir).unwrap();
     let mut book = FsDetailBook::new(taskdir).unwrap();

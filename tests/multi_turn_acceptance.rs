@@ -1107,6 +1107,7 @@ async fn multi_turn_export_load_keeps_all_runs_and_their_history() {
     assert_eq!(wait_for_done(&handle, &mut events).await, "first answer");
     let (handle, mut events) = engine.continue_task("second goal".into()).await.unwrap();
     assert_eq!(wait_for_done(&handle, &mut events).await, "second answer");
+    let source_conversation = engine.conversation(0, 1_000).unwrap();
     let envelope = handle.export(None).await.unwrap();
 
     let target = tempdir().unwrap();
@@ -1126,6 +1127,7 @@ async fn multi_turn_export_load_keeps_all_runs_and_their_history() {
     assert_eq!(view.status, RunStatus::Done);
     assert_eq!(view.goal.as_deref(), Some("second goal"));
     assert_eq!(view.actions.len(), 1);
+    assert_eq!(loaded.conversation(0, 1_000).unwrap(), source_conversation);
 
     let (handle, mut events) = loaded.continue_task("third goal".into()).await.unwrap();
     assert_eq!(wait_for_done(&handle, &mut events).await, "third answer");

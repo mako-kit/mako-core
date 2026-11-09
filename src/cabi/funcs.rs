@@ -965,6 +965,43 @@ fn queue_snapshot(
     }
 }
 
+fn conversation_page(
+    engine: *mut MakoEngine,
+    after_cursor: u64,
+    limit: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> CabiResult<()> {
+    if engine.is_null() {
+        return Err(CabiError::new(MAKO_ERR_NULL_HANDLE, "engine is null"));
+    }
+    if out_len.is_null() {
+        return Err(CabiError::invalid("out_len must not be null"));
+    }
+    if out_cap > 0 && out_buf.is_null() {
+        return Err(CabiError::invalid(
+            "out_buf must not be null when out_cap > 0",
+        ));
+    }
+    // SAFETY: the caller promises the engine pointer is valid and thread-affine.
+    let engine = unsafe { &*engine };
+    let page = engine
+        .engine
+        .conversation(after_cursor, limit as usize)
+        .map_err(CabiError::from_engine)?;
+    let json = serde_json::to_vec(&page)
+        .map_err(|err| CabiError::internal(format!("failed to serialize conversation: {err}")))?;
+    let code = write_bytes(&json, out_buf, out_cap, out_len, MAKO_ERR_BUFFER_TOO_SMALL);
+    if code == MAKO_OK {
+        Ok(())
+    } else if code == MAKO_ERR_BUFFER_TOO_SMALL {
+        Err(CabiError::new(code, "output buffer too small"))
+    } else {
+        Err(CabiError::invalid("invalid output buffer"))
+    }
+}
+
 /// Non-blocking retrieval of the next run the engine auto-started by draining
 /// the input queue. Writes a null `out_run` and returns MAKO_POLL_EMPTY when no
 /// auto-started run is currently waiting.
@@ -1431,6 +1468,29 @@ pub extern "C" fn mako_queue_snapshot(
     out_len: *mut usize,
 ) -> i32 {
     ffi_guard(|| result_to_code(queue_snapshot(engine, out_buf, out_cap, out_len)))
+}
+
+/// Project one stable conversation page from TaskMemo journal facts. The
+/// cursor is an exclusive journal sequence and survives process restarts.
+#[no_mangle]
+pub extern "C" fn mako_conversation_page(
+    engine: *mut MakoEngine,
+    after_cursor: u64,
+    limit: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    ffi_guard(|| {
+        result_to_code(conversation_page(
+            engine,
+            after_cursor,
+            limit,
+            out_buf,
+            out_cap,
+            out_len,
+        ))
+    })
 }
 
 /// Retrieve the next run the engine auto-started by draining the input queue

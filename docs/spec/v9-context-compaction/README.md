@@ -1,6 +1,6 @@
 # mako-core v9：Working View、上下文压缩与 FFI readiness wait
 
-> 状态：**P0 已批准并实现；P1 readiness wait 明确后置**。基线保持 27 个 C ABI 符号。
+> 状态：**P0 已批准并实现；P1 readiness wait 明确后置**。v9 本身保持当时的 27 个 C ABI 符号；后续 MA-008 只追加 conversation projection。
 > 顺序：P0 Working View + context compaction 先单独实现；P1 readiness wait 后续单独实现，不混成一个大提交。
 > 范围只在 `mako-core`；不修改 Maker/mako-app，不引入模型目录服务，不搬运外部 TS pipeline。
 

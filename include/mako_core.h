@@ -443,6 +443,21 @@ int32_t mako_queue_snapshot(MakoEngine *engine,
                             size_t *out_len);
 
 /*
+ * Project a stable conversation page from TaskMemo facts as UTF-8 JSON.
+ * after_cursor is an exclusive journal sequence (0 starts at the beginning),
+ * never an event-poll sequence. limit must be in 1..=1000. The response is:
+ * {"items":[...],"next_cursor":N,"has_more":bool}. Items are tagged
+ * user/assistant/tool/terminal. Tool items carry their durable DetailRef.
+ * Buffer-too-small follows mako_queue_snapshot.
+ */
+int32_t mako_conversation_page(MakoEngine *engine,
+                               uint64_t after_cursor,
+                               uint32_t limit,
+                               uint8_t *out_buf,
+                               size_t out_cap,
+                               size_t *out_len);
+
+/*
  * v6: Retrieve the next run the engine auto-started by draining the input
  * queue after a previous run finished. Returns MAKO_POLL_OK with a non-null
  * *out_run, or MAKO_POLL_EMPTY with *out_run set to NULL when none is waiting.
