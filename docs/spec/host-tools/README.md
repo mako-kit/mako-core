@@ -89,6 +89,7 @@ int32_t mako_complete_host_tool(
       "description": "Validate the current Cavo project and return structured diagnostics.",
       "input_schema": { "type": "object", "additionalProperties": false },
       "effect": "read_only",
+      "idempotent": true,
       "timeout_ms": 30000
     },
     {
@@ -96,6 +97,7 @@ int32_t mako_complete_host_tool(
       "description": "Atomically apply an edit against an expected project revision.",
       "input_schema": { "type": "object" },
       "effect": "side_effect",
+      "idempotent": false,
       "timeout_ms": 30000
     }
   ]
@@ -104,6 +106,7 @@ int32_t mako_complete_host_tool(
 
 - 工具名稳定、全局唯一，建议 `mako__<domain>__<verb>`；core 视为不透明标识，不认识 project/CAM/device。
 - `effect` 本期只有 `read_only` 与 `side_effect`。前者沿用只读策略；后者沿用 approval mode 的拒绝/询问/放行，但不解析 `args.path`，不冒充 file write/network。core 不增加“加工专用确认”；设备安全确认和是否允许自动启动由 Cavo/mako-tools 的既有策略决定。
+- `idempotent` 可选且默认 `false`。只有工具实现能保证同一逻辑操作重复执行安全，或按稳定 `operation_id` 去重/对账时才能声明 `true`；`call_id` 不是去重证明。
 - `timeout_ms` 必须有有限上限；description 与 JSON Schema 是模型可见契约。实际不可用的能力不得注册，不能在 UI 或结果里假成功。
 - 清单只描述逻辑能力。macOS/Windows/Linux 或 Qt/原生库的实现选择由 `mako-tools` 注入；同名契约可用不同成熟实现，缺能力就从清单缺席，core 不新增平台条件编译。
 
@@ -117,6 +120,7 @@ int32_t mako_complete_host_tool(
   "request_id": "uuid",
   "run_id": "uuid",
   "call_id": "model-call-id",
+  "operation_id": "stable-logical-operation-uuid",
   "tool": "mako__project__apply",
   "arguments": {},
   "deadline_ms": 30000
@@ -131,7 +135,9 @@ int32_t mako_complete_host_tool(
 }
 ```
 
-只有 `type=call` 是执行授权。`action_request` 继续是统一观察事件，不能触发宿主副作用。`request_id` 是一次宿主执行的幂等键；`call_id` 仍是模型调用键，两者不能混用。
+只有 `type=call` 是执行授权。`action_request` 继续是统一观察事件，不能触发宿主副作用。`request_id` 标识一次 broker 投递，重试时会变化；`operation_id` 标识写入 TaskMemo 的稳定逻辑操作，宿主用它去重或对账；`call_id` 只是模型调用键，三者不能混用。
+
+core 在实际派发前 fsync `ToolExecutionStarted`。崩溃、取消或超时后，未闭合的只读调用可在当前策略仍授权时重试；副作用调用只有持久事实和当前清单都声明幂等时才复用同一 `operation_id` 重试。其余调用闭合为 `outcome_unknown`，不得按 `call_id` 自动重放。
 
 宿主完成时提交：
 
@@ -164,7 +170,7 @@ int32_t mako_complete_host_tool(
 
 - `MakoEngine` 持有 host broker、注册清单和所有 pending 请求；`MakoRun` 仍只持有一次 run。一个 engine 同时只有一个活动 run，宿主工具请求仍按当前循环顺序执行。
 - run 取消或宿主工具超时会先从 pending 表原子移除，再排入一条 `cancel` 消息并终结等待；晚到结果返回 state misuse。取消是协作信号，不承诺回滚已提交的设备/文件副作用。
-- `mako-tools` 在提交副作用前再次检查取消，并用 `request_id` 去重。工程写入必须带 `expected_revision`、事务式全成或全败；冲突不得局部落盘。成功结果返回新 revision 和旧 CAM/预览失效信息；手动编辑与 AI 编辑都遵守同一规则。
+- `mako-tools` 在提交副作用前再次检查取消，并对声明幂等的工具用 `operation_id` 去重或对账。工程写入必须带 `expected_revision`、事务式全成或全败；冲突不得局部落盘。成功结果返回新 revision 和旧 CAM/预览失效信息；手动编辑与 AI 编辑都遵守同一规则。
 - 关闭顺序：停止投递新调用 -> cancel 活动 run -> 继续拉取并转发 cancel -> 等 `done/error` 或 CLOSED -> run destroy -> engine destroy。不得为省事在活动请求期间提前 destroy。
 - 所有使用同一 engine/run 的 ABI 调用和对应 `mako_last_error` 保持在创建它们的 core bridge OS 线程。`mako-tools` 可在 UI、线程池或平台服务异步执行，但完成结果必须 marshal 回该线程再调 C ABI。
 - 输入字节只借用到函数返回；core 在注册/complete 时复制所需 JSON。输出缓冲由宿主分配；core 不持有 Qt 指针，不保存 userdata，也不从 Tokio 线程调用宿主代码。

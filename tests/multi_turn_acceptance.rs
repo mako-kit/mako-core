@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
@@ -9,9 +10,9 @@ use mako_core::model::{Message, ModelClient, ModelError, ModelReply};
 use mako_core::taskmemo::detailbook::{DetailBook, FsDetailBook};
 use mako_core::taskmemo::taskline::{FsTaskLine, TaskEvent, TaskLine};
 use mako_core::{
-    ContentBlock, Decision, DetailKind, Engine, EngineConfig, EngineError, Event, ImageSource,
-    LoadError, RunStatus, TaskInput, Tool, ToolCall, ToolEffect, ToolExecution, ToolOutput,
-    ToolRegistry, ToolSpec,
+    ApprovalMode, ContentBlock, Decision, DetailKind, Engine, EngineConfig, EngineError, Event,
+    ImageSource, LoadError, RunStatus, SimpleToolPolicy, TaskInput, Tool, ToolCall,
+    ToolCallContext, ToolEffect, ToolExecution, ToolOutput, ToolRegistry, ToolSpec,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -98,6 +99,92 @@ struct SideEffectTool {
     spec: ToolSpec,
 }
 
+struct IdempotentHostTool {
+    spec: ToolSpec,
+    operations: Arc<Mutex<Vec<String>>>,
+}
+
+impl IdempotentHostTool {
+    fn new(operations: Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            spec: ToolSpec {
+                name: "deduplicated".into(),
+                description: "side effect with operation-id deduplication".into(),
+                parameters: json!({"type": "object"}),
+                idempotent: true,
+            },
+            operations,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for IdempotentHostTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::SideEffect
+    }
+
+    fn execution(&self) -> ToolExecution {
+        ToolExecution::Host
+    }
+
+    async fn execute(&self, _args: serde_json::Value) -> Result<ToolOutput, mako_core::ToolError> {
+        unreachable!("host execution requires context")
+    }
+
+    async fn execute_with_context(
+        &self,
+        _args: serde_json::Value,
+        context: ToolCallContext,
+    ) -> Result<ToolOutput, mako_core::ToolError> {
+        self.operations.lock().unwrap().push(context.operation_id);
+        Ok(ToolOutput::success(
+            DetailKind::Generic,
+            b"applied".to_vec(),
+            "applied",
+        ))
+    }
+}
+
+struct HangingSideEffectTool {
+    spec: ToolSpec,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl HangingSideEffectTool {
+    fn new(entered: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            spec: ToolSpec {
+                name: "hanging_mutation".into(),
+                description: "mutation that does not acknowledge completion".into(),
+                parameters: json!({"type": "object"}),
+                idempotent: false,
+            },
+            entered,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for HangingSideEffectTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::SideEffect
+    }
+
+    async fn execute(&self, _args: serde_json::Value) -> Result<ToolOutput, mako_core::ToolError> {
+        self.entered.notify_one();
+        std::future::pending().await
+    }
+}
+
 impl SideEffectTool {
     fn new(name: &str) -> Self {
         Self {
@@ -132,6 +219,20 @@ impl Tool for SideEffectTool {
 
 fn engine_with_echo(model: Arc<RecordingModel>, taskdir: &std::path::Path) -> Engine {
     engine_with_echo_and_turns(model, taskdir, 20)
+}
+
+fn full_access_engine(
+    config: EngineConfig,
+    model: Arc<RecordingModel>,
+    tools: ToolRegistry,
+) -> Engine {
+    Engine::new_with_policy(
+        config,
+        model,
+        tools,
+        Arc::new(SimpleToolPolicy::new(Vec::new(), ApprovalMode::FullAccess)),
+    )
+    .unwrap()
 }
 
 fn engine_with_echo_and_turns(
@@ -218,6 +319,228 @@ async fn continue_requires_history_and_an_orphan_running_run_is_not_continuable(
     ));
     let (handle, mut events) = engine.resume().await.unwrap();
     assert_eq!(wait_for_done(&handle, &mut events).await, "resumed");
+}
+
+#[tokio::test]
+async fn resume_marks_started_side_effect_outcome_unknown_without_replay() {
+    let dir = tempdir().unwrap();
+    {
+        let mut line = FsTaskLine::new(dir.path()).unwrap();
+        append_run_started(&mut line, 1, "unsafe operation");
+        line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
+        line.append(TaskEvent::AssistantAction {
+            turn_id: 1,
+            text: None,
+            tool_calls: vec![ToolCall::new("mutate-1", "mutate", json!({}))],
+        })
+        .unwrap();
+        line.append(TaskEvent::ToolExecutionStarted {
+            turn_id: 1,
+            call_id: "mutate-1".into(),
+            operation_id: "operation-stable".into(),
+            effect: ToolEffect::SideEffect,
+            idempotent: false,
+        })
+        .unwrap();
+    }
+    let model = Arc::new(RecordingModel::new(vec![ModelReply::text("reconciled")]));
+    let mut tools = ToolRegistry::new();
+    tools.register(SideEffectTool::new("mutate")).unwrap();
+    let engine = Engine::new(EngineConfig::new(dir.path()), model.clone(), tools).unwrap();
+    let (handle, mut events) = engine.resume().await.unwrap();
+    assert_eq!(wait_for_done(&handle, &mut events).await, "reconciled");
+    assert!(model.seen()[0].iter().any(|message| {
+        message.role == "tool"
+            && message
+                .text_content()
+                .is_some_and(|text| text.contains("outcome_unknown: operation operation-stable"))
+    }));
+}
+
+#[tokio::test]
+async fn resume_retries_started_read_only_operation() {
+    let dir = tempdir().unwrap();
+    {
+        let mut line = FsTaskLine::new(dir.path()).unwrap();
+        append_run_started(&mut line, 1, "safe operation");
+        line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
+        line.append(TaskEvent::AssistantAction {
+            turn_id: 1,
+            text: None,
+            tool_calls: vec![tool_call("safe-1")],
+        })
+        .unwrap();
+        line.append(TaskEvent::ToolExecutionStarted {
+            turn_id: 1,
+            call_id: "safe-1".into(),
+            operation_id: "read-operation-stable".into(),
+            effect: ToolEffect::ReadOnly,
+            idempotent: true,
+        })
+        .unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(RecordingModel::new(vec![ModelReply::text("retried")]));
+    let mut tools = ToolRegistry::new();
+    tools.register(EchoTool::new(calls.clone())).unwrap();
+    let engine = Engine::new(EngineConfig::new(dir.path()), model, tools).unwrap();
+    let (handle, mut events) = engine.resume().await.unwrap();
+    assert_eq!(wait_for_done(&handle, &mut events).await, "retried");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let entries = FsTaskLine::open_read_only(dir.path())
+        .unwrap()
+        .replay()
+        .unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.event, TaskEvent::ToolExecutionStarted { .. }))
+            .count(),
+        1,
+        "retry must reuse the persisted operation id"
+    );
+}
+
+#[tokio::test]
+async fn resume_retries_idempotent_side_effect_with_stable_operation_id() {
+    let dir = tempdir().unwrap();
+    {
+        let mut line = FsTaskLine::new(dir.path()).unwrap();
+        append_run_started(&mut line, 1, "deduplicated operation");
+        line.append(TaskEvent::TurnStarted { turn_id: 1 }).unwrap();
+        line.append(TaskEvent::AssistantAction {
+            turn_id: 1,
+            text: None,
+            tool_calls: vec![ToolCall::new("apply-1", "deduplicated", json!({}))],
+        })
+        .unwrap();
+        line.append(TaskEvent::ToolExecutionStarted {
+            turn_id: 1,
+            call_id: "apply-1".into(),
+            operation_id: "operation-stable".into(),
+            effect: ToolEffect::SideEffect,
+            idempotent: true,
+        })
+        .unwrap();
+    }
+
+    let operations = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(RecordingModel::new(vec![ModelReply::text("reconciled")]));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(IdempotentHostTool::new(operations.clone()))
+        .unwrap();
+    let engine = full_access_engine(EngineConfig::new(dir.path()), model, tools);
+    let (handle, mut events) = engine.resume().await.unwrap();
+    assert_eq!(wait_for_done(&handle, &mut events).await, "reconciled");
+    assert_eq!(&*operations.lock().unwrap(), &["operation-stable"]);
+
+    let entries = FsTaskLine::open_read_only(dir.path())
+        .unwrap()
+        .replay()
+        .unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.event, TaskEvent::ToolExecutionStarted { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn dispatch_boundary_precedes_the_tool_result() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(RecordingModel::new(vec![
+        ModelReply::calls(vec![tool_call("safe-1")]),
+        ModelReply::text("done"),
+    ]));
+    let engine = engine_with_echo(model, dir.path());
+    let (handle, mut events) = engine.submit("read".into()).await.unwrap();
+    assert_eq!(wait_for_done(&handle, &mut events).await, "done");
+
+    let entries = FsTaskLine::open_read_only(dir.path())
+        .unwrap()
+        .replay()
+        .unwrap();
+    let action = entries
+        .iter()
+        .position(|entry| matches!(entry.event, TaskEvent::AssistantAction { .. }))
+        .unwrap();
+    let started = entries
+        .iter()
+        .position(|entry| matches!(entry.event, TaskEvent::ToolExecutionStarted { .. }))
+        .unwrap();
+    let resulted = entries
+        .iter()
+        .position(|entry| matches!(entry.event, TaskEvent::ToolResulted { .. }))
+        .unwrap();
+    assert!(action < started && started < resulted);
+}
+
+#[tokio::test]
+async fn cancelling_a_dispatched_side_effect_records_outcome_unknown() {
+    let dir = tempdir().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let model = Arc::new(RecordingModel::new(vec![ModelReply::calls(vec![
+        ToolCall::new("mutate-1", "hanging_mutation", json!({})),
+    ])]));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(HangingSideEffectTool::new(entered.clone()))
+        .unwrap();
+    let engine = full_access_engine(EngineConfig::new(dir.path()), model, tools);
+    let (handle, mut events) = engine.submit("mutate".into()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    handle.cancel().await.unwrap();
+    while let Some(envelope) = events.recv().await {
+        if matches!(envelope.event, Event::Error { .. }) {
+            break;
+        }
+    }
+    assert_eq!(handle.status(), RunStatus::Cancelled);
+
+    let view = engine.task_view().unwrap();
+    let detail = &view.actions.last().unwrap().detail;
+    let content = FsDetailBook::new(dir.path())
+        .unwrap()
+        .get(&detail.key)
+        .unwrap();
+    assert!(String::from_utf8(content)
+        .unwrap()
+        .contains("outcome_unknown: operation"));
+}
+
+#[tokio::test]
+async fn timing_out_a_dispatched_side_effect_reports_outcome_unknown() {
+    let dir = tempdir().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let model = Arc::new(RecordingModel::new(vec![
+        ModelReply::calls(vec![ToolCall::new(
+            "mutate-1",
+            "hanging_mutation",
+            json!({}),
+        )]),
+        ModelReply::text("handled"),
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.register(HangingSideEffectTool::new(entered)).unwrap();
+    let mut config = EngineConfig::new(dir.path());
+    config.tool_timeout = Duration::from_millis(20);
+    let engine = full_access_engine(config, model, tools);
+    let (handle, mut events) = engine.submit("mutate".into()).await.unwrap();
+    let mut reason = None;
+    while let Some(envelope) = events.recv().await {
+        match envelope.event {
+            Event::ActionResult { error_reason, .. } => reason = error_reason,
+            Event::Done { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(handle.status(), RunStatus::Done);
+    assert_eq!(reason, Some(mako_core::ErrorReason::OutcomeUnknown));
 }
 
 #[tokio::test]

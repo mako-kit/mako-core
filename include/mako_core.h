@@ -294,8 +294,10 @@ int32_t mako_task_status(MakoEngine *engine);
  * {"schema_version":1,"provider":"mako-tools","tools":[{
  *   "name":"mako__domain__verb","description":"...",
  *   "input_schema":{"type":"object"},
- *   "effect":"read_only|side_effect","timeout_ms":30000
+ *   "effect":"read_only|side_effect","idempotent":false,
+ *   "timeout_ms":30000
  * }]}
+ * idempotent is optional and defaults to false.
  */
 int32_t mako_register_host_tools(MakoEngine *engine,
                                  const uint8_t *manifest_json,
@@ -307,6 +309,9 @@ int32_t mako_register_host_tools(MakoEngine *engine,
  * mako_poll_event. MAKO_POLL_CLOSED is not returned while engine is alive.
  * Messages are JSON tagged with type=call or type=cancel. Only a delivered
  * call authorizes execution; action_request remains an observation event.
+ * A call includes request_id (this delivery), call_id (the model call), and
+ * operation_id (stable across an authorized retry). Idempotent hosts must use
+ * operation_id, not request_id or call_id, for deduplication/reconciliation.
  */
 int32_t mako_poll_host_tool(MakoEngine *engine,
                             uint8_t *out_buf,

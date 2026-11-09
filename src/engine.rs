@@ -1603,6 +1603,7 @@ async fn prepare_working_view(
                         TaskEvent::RequestSnapshot { .. }
                             | TaskEvent::ContextCompacted { .. }
                             | TaskEvent::ContextCompactionFailed { .. }
+                            | TaskEvent::ToolExecutionStarted { .. }
                     )
                 })
                 .cloned()
@@ -1905,13 +1906,28 @@ async fn execute_batch(
             args: call.args.clone(),
         });
 
+        let started = started_operation(&inner.replay()?, batch.turn_id, &call.call_id);
+
         if call.name == "mako__core__detail_get" {
+            if started.is_none() {
+                inner.append(TaskEvent::ToolExecutionStarted {
+                    turn_id: batch.turn_id,
+                    call_id: call.call_id.clone(),
+                    operation_id: Uuid::new_v4().to_string(),
+                    effect: crate::tools::ToolEffect::ReadOnly,
+                    idempotent: true,
+                })?;
+            }
             let output = execute_detail_get(inner, &emitter.run_id, &call.args);
             record_tool_output(inner, batch, call, output, messages, emitter)?;
             continue;
         }
 
         let Some(tool_ref) = inner.tool(&call.name) else {
+            if let Some(started) = &started {
+                record_outcome_unknown(inner, batch, call, started, messages, emitter)?;
+                continue;
+            }
             record_tool_output(
                 inner,
                 batch,
@@ -1927,6 +1943,24 @@ async fn execute_batch(
         };
         let effect = tool_ref.effect();
         let execution = tool_ref.execution();
+        let retry_allowed = started.as_ref().is_none_or(|started| {
+            (started.effect == crate::tools::ToolEffect::ReadOnly
+                && effect == crate::tools::ToolEffect::ReadOnly)
+                || (started.idempotent && tool_ref.spec().idempotent)
+        });
+        if !retry_allowed {
+            record_outcome_unknown(
+                inner,
+                batch,
+                call,
+                started
+                    .as_ref()
+                    .expect("retry check requires started operation"),
+                messages,
+                emitter,
+            )?;
+            continue;
+        }
 
         let plan = approval_plan(
             inner.policy.evaluate(ToolPolicyRequest {
@@ -1941,7 +1975,11 @@ async fn execute_batch(
 
         match plan {
             ApprovalPlan::Reject(reason) => {
-                record_rejection(inner, batch, call, reason, messages, emitter)?;
+                if let Some(started) = &started {
+                    record_outcome_unknown(inner, batch, call, started, messages, emitter)?;
+                } else {
+                    record_rejection(inner, batch, call, reason, messages, emitter)?;
+                }
                 continue;
             }
             ApprovalPlan::Ask { remember } => {
@@ -1970,14 +2008,18 @@ async fn execute_batch(
                     decision,
                 })?;
                 if decision == Decision::Reject {
-                    record_rejection(
-                        inner,
-                        batch,
-                        call,
-                        "user rejected".into(),
-                        messages,
-                        emitter,
-                    )?;
+                    if let Some(started) = &started {
+                        record_outcome_unknown(inner, batch, call, started, messages, emitter)?;
+                    } else {
+                        record_rejection(
+                            inner,
+                            batch,
+                            call,
+                            "user rejected".into(),
+                            messages,
+                            emitter,
+                        )?;
+                    }
                     continue;
                 }
                 if remember {
@@ -1987,7 +2029,22 @@ async fn execute_batch(
             ApprovalPlan::Run => {}
         }
 
-        let output = match execution {
+        let operation_id = match &started {
+            Some(started) => started.operation_id.clone(),
+            None => {
+                let operation_id = Uuid::new_v4().to_string();
+                inner.append(TaskEvent::ToolExecutionStarted {
+                    turn_id: batch.turn_id,
+                    call_id: call.call_id.clone(),
+                    operation_id: operation_id.clone(),
+                    effect,
+                    idempotent: tool_ref.spec().idempotent,
+                })?;
+                operation_id
+            }
+        };
+
+        let mut output = match execution {
             ToolExecution::InProcess => tokio::select! {
                 output = execute_in_process_tool(inner, &call.name, call.args.clone()) => output,
                 _ = inbox.wait_cancelled() => return Ok(BatchOutcome::Cancelled),
@@ -2000,11 +2057,21 @@ async fn execute_batch(
                     ToolCallContext {
                         run_id: emitter.run_id.clone(),
                         call_id: call.call_id.clone(),
+                        operation_id: operation_id.clone(),
                     },
                 ) => output,
                 _ = inbox.wait_cancelled() => return Ok(BatchOutcome::Cancelled),
             },
         };
+        if effect == crate::tools::ToolEffect::SideEffect
+            && output.error_reason == Some(ErrorReason::Timeout)
+        {
+            output = ToolOutput::error(
+                DetailKind::ToolError,
+                format!("outcome_unknown: operation {operation_id} timed out after dispatch"),
+            )
+            .with_error_reason(ErrorReason::OutcomeUnknown);
+        }
         record_tool_output(inner, batch, call, output, messages, emitter)?;
 
         // A cancellation may have arrived while the tool was executing. The
@@ -2150,6 +2217,59 @@ fn record_rejection(
     record_tool_output(inner, batch, call, output, messages, emitter)
 }
 
+#[derive(Clone)]
+struct StartedOperation {
+    operation_id: String,
+    effect: crate::tools::ToolEffect,
+    idempotent: bool,
+}
+
+fn started_operation(
+    entries: &[Journaled],
+    turn_id: u32,
+    call_id: &str,
+) -> Option<StartedOperation> {
+    entries.iter().rev().find_map(|entry| match &entry.event {
+        TaskEvent::ToolExecutionStarted {
+            turn_id: event_turn,
+            call_id: event_call,
+            operation_id,
+            effect,
+            idempotent,
+        } if *event_turn == turn_id && event_call == call_id => Some(StartedOperation {
+            operation_id: operation_id.clone(),
+            effect: *effect,
+            idempotent: *idempotent,
+        }),
+        _ => None,
+    })
+}
+
+fn record_outcome_unknown(
+    inner: &EngineInner,
+    batch: &Batch,
+    call: &crate::model::ToolCall,
+    started: &StartedOperation,
+    messages: &mut Vec<Message>,
+    emitter: &mut EventEmitter,
+) -> Result<(), EngineError> {
+    record_tool_output(
+        inner,
+        batch,
+        call,
+        ToolOutput::error(
+            DetailKind::ToolError,
+            format!(
+                "outcome_unknown: operation {} may have executed; automatic replay is unsafe",
+                started.operation_id
+            ),
+        )
+        .with_error_reason(ErrorReason::OutcomeUnknown),
+        messages,
+        emitter,
+    )
+}
+
 fn record_tool_output(
     inner: &EngineInner,
     batch: &Batch,
@@ -2212,6 +2332,7 @@ async fn execute_in_process_tool(inner: &EngineInner, name: &str, args: Value) -
         Err(_) => {
             tool.cancel();
             ToolOutput::error(DetailKind::ToolError, format!("tool `{name}` timed out"))
+                .with_error_reason(ErrorReason::Timeout)
         }
     }
 }
@@ -2320,6 +2441,7 @@ fn hydrate(
             | TaskEvent::RequestSnapshot { .. }
             | TaskEvent::ContextCompacted { .. }
             | TaskEvent::ContextCompactionFailed { .. }
+            | TaskEvent::ToolExecutionStarted { .. }
             | TaskEvent::RunFinished { .. } => index += 1,
         }
     }
@@ -2334,6 +2456,7 @@ fn batch_end(entries: &[Journaled], start: usize) -> usize {
             TaskEvent::ToolResulted { .. }
                 | TaskEvent::ConfirmationDecision { .. }
                 | TaskEvent::EscapeHatchUsed { .. }
+                | TaskEvent::ToolExecutionStarted { .. }
         )
     {
         end += 1;
@@ -2435,7 +2558,8 @@ fn latest_batch(entries: &[Journaled]) -> Option<Batch> {
             | TaskEvent::EscapeHatchUsed { .. }
             | TaskEvent::RequestSnapshot { .. }
             | TaskEvent::ContextCompacted { .. }
-            | TaskEvent::ContextCompactionFailed { .. } => {}
+            | TaskEvent::ContextCompactionFailed { .. }
+            | TaskEvent::ToolExecutionStarted { .. } => {}
         }
     }
     batch
@@ -2808,12 +2932,24 @@ fn close_terminal_pending_calls(inner: &EngineInner) -> Result<(), EngineError> 
     let rejected = collect_batch_rejections(&entries, batch.turn_id);
     for call in batch.pending {
         let key = (batch.turn_id, call.call_id.clone());
-        let (kind, content): (DetailKind, &[u8]) = if rejected.contains(&key) {
-            (DetailKind::Rejected, b"user rejected")
+        let (kind, content) = if rejected.contains(&key) {
+            (DetailKind::Rejected, b"user rejected".to_vec())
+        } else if let Some(started) = started_operation(&entries, batch.turn_id, &call.call_id) {
+            (
+                DetailKind::ToolError,
+                format!(
+                    "outcome_unknown: operation {} may have executed",
+                    started.operation_id
+                )
+                .into_bytes(),
+            )
         } else {
-            (DetailKind::ToolError, b"run ended before execution")
+            (
+                DetailKind::ToolError,
+                b"run ended before execution".to_vec(),
+            )
         };
-        let detail = inner.put_detail(kind, content)?;
+        let detail = inner.put_detail(kind, &content)?;
         inner.append(TaskEvent::ToolResulted {
             turn_id: batch.turn_id,
             call_id: call.call_id,

@@ -57,6 +57,8 @@ struct HostToolDeclaration {
     description: String,
     input_schema: Value,
     effect: ManifestEffect,
+    #[serde(default)]
+    idempotent: bool,
     timeout_ms: u64,
 }
 
@@ -67,6 +69,7 @@ enum HostToolMessage {
         request_id: String,
         run_id: String,
         call_id: String,
+        operation_id: String,
         tool: String,
         arguments: Value,
         deadline_ms: u64,
@@ -278,6 +281,7 @@ impl HostToolBroker {
             request_id: request_id.clone(),
             run_id: context.run_id.clone(),
             call_id: context.call_id.clone(),
+            operation_id: context.operation_id.clone(),
             tool: tool.to_owned(),
             arguments,
             deadline_ms: timeout.as_millis().min(u64::MAX as u128) as u64,
@@ -413,7 +417,7 @@ impl HostTool {
                 name: declaration.name,
                 description: declaration.description,
                 parameters: declaration.input_schema,
-                idempotent: false,
+                idempotent: declaration.idempotent,
             },
             effect: match declaration.effect {
                 ManifestEffect::ReadOnly => ToolEffect::ReadOnly,
@@ -571,7 +575,39 @@ mod tests {
         ToolCallContext {
             run_id: "run-1".into(),
             call_id: id.into(),
+            operation_id: format!("operation-{id}"),
         }
+    }
+
+    #[test]
+    fn manifest_idempotency_is_explicit_and_defaults_to_false() {
+        let broker = Arc::new(HostToolBroker::new(2));
+        let raw = json!({
+            "schema_version": 1,
+            "provider": "mako-tools",
+            "tools": [
+                {
+                    "name": "legacy",
+                    "description": "legacy declaration",
+                    "input_schema": {"type": "object"},
+                    "effect": "side_effect",
+                    "timeout_ms": 1000
+                },
+                {
+                    "name": "deduplicated",
+                    "description": "deduplicated declaration",
+                    "input_schema": {"type": "object"},
+                    "effect": "side_effect",
+                    "idempotent": true,
+                    "timeout_ms": 1000
+                }
+            ]
+        })
+        .to_string();
+
+        let tools = parse_manifest(&raw, broker).unwrap();
+        assert!(!tools[0].spec().idempotent);
+        assert!(tools[1].spec().idempotent);
     }
 
     #[test]

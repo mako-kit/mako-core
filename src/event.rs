@@ -87,6 +87,7 @@ pub enum ErrorReason {
     Timeout,
     WorkerMissing,
     ToolFailed,
+    OutcomeUnknown,
     #[default]
     Internal,
 }
@@ -207,6 +208,7 @@ mod tests {
             (ErrorReason::Timeout, "timeout"),
             (ErrorReason::WorkerMissing, "worker_missing"),
             (ErrorReason::ToolFailed, "tool_failed"),
+            (ErrorReason::OutcomeUnknown, "outcome_unknown"),
             (ErrorReason::Internal, "internal"),
         ];
         for (reason, wire) in cases {

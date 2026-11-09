@@ -103,6 +103,9 @@
 - `mako_complete_host_tool` 对每个 request id 只接受一次；取消、超时、晚到和重复结果均
   fail closed，不恢复终态 run。manifest、call/cancel 与 result 的 JSON 形状以头文件和
   `docs/spec/host-tools/README.md` 为准。
+- manifest 的可选 `idempotent` 默认 false；call 消息的 `operation_id` 是跨恢复稳定的逻辑
+  操作键。`request_id` 只标识本次 broker 投递，`call_id` 只标识模型调用，两者都不能授权
+  未知副作用自动重放。
 
 ## 7. 不属于 ABI
 

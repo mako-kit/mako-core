@@ -208,6 +208,7 @@ poll: 1 POLL_OK / 2 POLL_EMPTY / 3 POLL_CLOSED / 4 POLL_BUFFER_TOO_SMALL
 | `cancelled` | false | 用户取消 |
 | `worker_missing` | false | worker 未启动/不可用 |
 | `tool_failed` | false | 工具执行失败 |
+| `outcome_unknown` | false | 工具已派发但无法证明外部副作用结果 |
 | `internal` | false | panic/未知/协议错误 |
 
 ### 11.3 分类落点

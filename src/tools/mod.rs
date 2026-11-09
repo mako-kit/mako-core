@@ -38,6 +38,7 @@ pub enum ToolExecution {
 pub struct ToolCallContext {
     pub run_id: String,
     pub call_id: String,
+    pub operation_id: String,
 }
 
 /// The model-visible description of a tool.
@@ -47,8 +48,8 @@ pub struct ToolSpec {
     pub description: String,
     /// JSON Schema for the tool arguments.
     pub parameters: Value,
-    /// Reserved for a future reconciliation layer. MVP does not use it to
-    /// decide whether a pending call may be replayed.
+    /// Whether replaying the same logical operation is safe. Host tools also
+    /// receive a stable operation id so they can deduplicate retries.
     pub idempotent: bool,
 }
 

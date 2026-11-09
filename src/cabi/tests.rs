@@ -394,6 +394,9 @@ fn host_tool_cabi_round_trip_preserves_structured_result_and_abi_state() {
     let request = wait_host_message(engine_ptr);
     assert_eq!(request["type"], "call");
     assert_eq!(request["call_id"], "call-1");
+    assert!(request["operation_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
     assert_eq!(request["arguments"]["project"], "demo");
     let request_id = request["request_id"].as_str().unwrap();
     let invalid_result = json!({"ok": true, "summary": "missing content"}).to_string();

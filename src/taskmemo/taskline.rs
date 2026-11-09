@@ -18,6 +18,7 @@ use crate::event::{Decision, RunStatus};
 use crate::model::{Message, ResolvedRunOptions};
 use crate::taskmemo::detailbook::DetailRef;
 use crate::taskmemo::types::{ImageSource, ToolCall};
+use crate::tools::ToolEffect;
 use crate::tools::ToolSpec;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +122,15 @@ pub enum TaskEvent {
         reason: String,
         fallback: String,
     },
+    /// Durable dispatch boundary. Once present without ToolResulted, the
+    /// external outcome may be unknown after crash/cancel/timeout.
+    ToolExecutionStarted {
+        turn_id: u32,
+        call_id: String,
+        operation_id: String,
+        effect: ToolEffect,
+        idempotent: bool,
+    },
     FinalAnswer {
         text: String,
     },
@@ -202,7 +212,8 @@ impl TaskView {
                 | TaskEvent::EscapeHatchUsed { .. }
                 | TaskEvent::RequestSnapshot { .. }
                 | TaskEvent::ContextCompacted { .. }
-                | TaskEvent::ContextCompactionFailed { .. } => {}
+                | TaskEvent::ContextCompactionFailed { .. }
+                | TaskEvent::ToolExecutionStarted { .. } => {}
                 TaskEvent::ToolResulted {
                     turn_id,
                     call_id,
