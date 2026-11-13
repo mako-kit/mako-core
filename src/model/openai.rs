@@ -263,6 +263,90 @@ fn content_json(blocks: &[ContentBlock]) -> Result<Value, ModelError> {
     Ok(Value::Array(parts))
 }
 
+/// Normalize the response forms that Chat Completions gateways commonly use
+/// without widening the engine's host-facing text contract. Unsupported parts
+/// fail explicitly instead of being dropped from an otherwise successful run.
+fn response_content_text(content: Value, label: &str) -> Result<Option<String>, ModelError> {
+    match content {
+        Value::Null => Ok(None),
+        Value::String(text) => Ok((!text.is_empty()).then_some(text)),
+        Value::Array(parts) => {
+            let mut rendered = Vec::with_capacity(parts.len());
+            for (index, part) in parts.into_iter().enumerate() {
+                let object = part.as_object().ok_or_else(|| {
+                    ModelError::Protocol(format!(
+                        "{label}[{index}] must be an object, received {}",
+                        json_value_kind(&part)
+                    ))
+                })?;
+                let part_type = object.get("type").and_then(Value::as_str).ok_or_else(|| {
+                    ModelError::Protocol(format!("{label}[{index}] requires string field \"type\""))
+                })?;
+                match part_type {
+                    "text" => {
+                        let text = object.get("text").and_then(Value::as_str).ok_or_else(|| {
+                            ModelError::Protocol(format!(
+                                "{label}[{index}] type \"text\" requires string field \"text\""
+                            ))
+                        })?;
+                        if !text.is_empty() {
+                            rendered.push(text.to_owned());
+                        }
+                    }
+                    "image_url" => {
+                        let url = object
+                            .get("image_url")
+                            .and_then(Value::as_object)
+                            .and_then(|image| image.get("url"))
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                ModelError::Protocol(format!(
+                                    "{label}[{index}] type \"image_url\" requires string field \"image_url.url\""
+                                ))
+                            })?;
+                        let url = reqwest::Url::parse(url).map_err(|_| {
+                            ModelError::Protocol(format!(
+                                "{label}[{index}] type \"image_url\" has an invalid URL"
+                            ))
+                        })?;
+                        if !matches!(url.scheme(), "http" | "https")
+                            || !url.username().is_empty()
+                            || url.password().is_some()
+                        {
+                            return Err(ModelError::Protocol(format!(
+                                "{label}[{index}] type \"image_url\" requires an http(s) URL without credentials"
+                            )));
+                        }
+                        rendered.push(format!("![Generated image](<{}>)", url.as_str()));
+                    }
+                    unsupported => {
+                        return Err(ModelError::Protocol(format!(
+                            "unsupported {label}[{index}] type \"{unsupported}\""
+                        )));
+                    }
+                }
+            }
+            let text = rendered.join("\n\n");
+            Ok((!text.is_empty()).then_some(text))
+        }
+        other => Err(ModelError::Protocol(format!(
+            "{label} must be a string, array, or null; received {}",
+            json_value_kind(&other)
+        ))),
+    }
+}
+
+fn json_value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 /// Convert OpenAI's `function.arguments` (which may be absent, null, an empty
 /// string, a JSON string, or already-parsed JSON) into the internal args
 /// object. An empty/absent value becomes `{}`; a non-empty string must parse
@@ -354,6 +438,7 @@ async fn chat_with_usage_impl(
         .into_iter()
         .next()
         .ok_or_else(|| ModelError::Protocol("response contained no choices".into()))?;
+    let response_text = response_content_text(choice.message.content, "assistant content")?;
     let response_tool_calls = choice.message.tool_calls.unwrap_or_default();
     let mut tool_calls = Vec::with_capacity(response_tool_calls.len());
     for (index, call) in response_tool_calls.into_iter().enumerate() {
@@ -370,7 +455,7 @@ async fn chat_with_usage_impl(
         });
     }
     Ok(ModelReply {
-        text: choice.message.content,
+        text: response_text,
         tool_calls,
     })
 }
@@ -612,7 +697,8 @@ fn process_sse_frame(
             observer.on_usage(usage.into_model_usage(), provider_usage_final)?;
         }
         for choice in chunk.choices {
-            if let Some(text) = choice.delta.content {
+            if let Some(text) = response_content_text(choice.delta.content, "stream delta content")?
+            {
                 if !text.is_empty() {
                     sink.on_text(&text);
                     acc.text.push_str(&text);
@@ -769,7 +855,7 @@ struct Choice {
 #[derive(Debug, Deserialize)]
 struct ResponseMessage {
     #[serde(default)]
-    content: Option<String>,
+    content: Value,
     #[serde(default)]
     tool_calls: Option<Vec<ResponseToolCall>>,
 }
@@ -807,7 +893,7 @@ struct StreamChoice {
 #[derive(Debug, Default, Deserialize)]
 struct StreamDelta {
     #[serde(default)]
-    content: Option<String>,
+    content: Value,
     #[serde(default)]
     tool_calls: Vec<StreamToolCallDelta>,
 }
@@ -1187,6 +1273,61 @@ mod tests {
         let value = client(false).message_json(&message).unwrap();
         assert_eq!(value["content"][0]["text"], "one");
         assert_eq!(value["content"][1]["text"], "two");
+    }
+
+    #[test]
+    fn response_content_parts_preserve_text_and_remote_image_links() {
+        let content = json!([
+            {"type": "text", "text": "Created"},
+            {"type": "image_url", "image_url": {"url": "https://cdn.example/out.png"}}
+        ]);
+        assert_eq!(
+            response_content_text(content, "assistant content").unwrap(),
+            Some("Created\n\n![Generated image](<https://cdn.example/out.png>)".into())
+        );
+    }
+
+    #[test]
+    fn unsupported_response_content_reports_the_exact_part_shape() {
+        let err = response_content_text(
+            json!([{"type": "audio", "audio_url": {"url": "https://example.com/a.mp3"}}]),
+            "assistant content",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid model response: unsupported assistant content[0] type \"audio\""
+        );
+
+        let err = response_content_text(json!({"type": "text", "text": "no"}), "assistant content")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid model response: assistant content must be a string, array, or null; received object"
+        );
+    }
+
+    #[test]
+    fn structured_stream_content_reaches_the_existing_text_sink() {
+        let chunk = json!({"choices": [{"delta": {"content": [
+            {"type": "text", "text": "Ready"},
+            {"type": "image_url", "image_url": {"url": "https://cdn.example/out.webp"}}
+        ]}}]});
+        let mut acc = StreamAccumulator::default();
+        let mut sink = CollectSink::default();
+        let mut observer = NoopUsageObserver;
+        process_sse_frame(
+            &format!("data: {chunk}"),
+            &mut acc,
+            &mut sink,
+            &mut observer,
+        )
+        .unwrap();
+        assert_eq!(
+            sink.text,
+            "Ready\n\n![Generated image](<https://cdn.example/out.webp>)"
+        );
+        assert_eq!(acc.into_reply().unwrap().text, Some(sink.text));
     }
 
     #[test]
