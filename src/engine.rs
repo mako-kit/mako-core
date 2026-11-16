@@ -1928,12 +1928,41 @@ fn fitting_working_view(
     tools: &[ToolSpec],
     run_options: &ResolvedRunOptions,
 ) -> Result<Option<Vec<Message>>, EngineError> {
+    if let Some(messages) =
+        fitting_working_view_variant(inner, entries, exempt, keep_turns, tools, run_options, true)?
+    {
+        return Ok(Some(messages));
+    }
+
+    // A persisted summary covers optional older history. Recent complete turns
+    // rank ahead of it, so omit the summary before dropping another turn.
+    fitting_working_view_variant(
+        inner,
+        entries,
+        exempt,
+        keep_turns,
+        tools,
+        run_options,
+        false,
+    )
+}
+
+fn fitting_working_view_variant(
+    inner: &EngineInner,
+    entries: &[Journaled],
+    exempt: &HashSet<(u32, String)>,
+    keep_turns: usize,
+    tools: &[ToolSpec],
+    run_options: &ResolvedRunOptions,
+    include_summary: bool,
+) -> Result<Option<Vec<Message>>, EngineError> {
     let full = render_working_view_with_detail_preview(
         inner,
         entries,
         exempt,
         keep_turns,
         MAX_INLINE_BYTES,
+        include_summary,
     )?;
     if check_request_budget(inner, &full, tools, run_options).is_ok() {
         return Ok(Some(full));
@@ -1941,7 +1970,14 @@ fn fitting_working_view(
 
     // Preserve complete tool-call batches and shrink only their DetailBook
     // previews. A zero-byte preview still carries the durable detail ref.
-    let minimal = render_working_view_with_detail_preview(inner, entries, exempt, keep_turns, 0)?;
+    let minimal = render_working_view_with_detail_preview(
+        inner,
+        entries,
+        exempt,
+        keep_turns,
+        0,
+        include_summary,
+    )?;
     if check_request_budget(inner, &minimal, tools, run_options).is_err() {
         return Ok(None);
     }
@@ -1957,6 +1993,7 @@ fn fitting_working_view(
             exempt,
             keep_turns,
             candidate_limit,
+            include_summary,
         )?;
         if check_request_budget(inner, &candidate, tools, run_options).is_ok() {
             low = candidate_limit;
@@ -2051,7 +2088,14 @@ fn render_working_view(
     exempt: &HashSet<(u32, String)>,
     keep_turns: usize,
 ) -> Result<Vec<Message>, EngineError> {
-    render_working_view_with_detail_preview(inner, entries, exempt, keep_turns, MAX_INLINE_BYTES)
+    render_working_view_with_detail_preview(
+        inner,
+        entries,
+        exempt,
+        keep_turns,
+        MAX_INLINE_BYTES,
+        true,
+    )
 }
 
 fn render_working_view_with_detail_preview(
@@ -2060,10 +2104,12 @@ fn render_working_view_with_detail_preview(
     exempt: &HashSet<(u32, String)>,
     keep_turns: usize,
     detail_preview_bytes: usize,
+    include_summary: bool,
 ) -> Result<Vec<Message>, EngineError> {
     let plan = working_view_plan(entries, keep_turns);
-    let summary = plan
-        .older_range
+    let summary = include_summary
+        .then_some(plan.older_range)
+        .flatten()
         .and_then(|range| latest_compaction(entries, range.end))
         .map(|(_, _, summary)| summary.to_owned());
     let mut messages =
@@ -2144,12 +2190,47 @@ fn check_request_budget(
         .saturating_add(estimate.uncertainty_tokens)
         .saturating_add(u64::from(profile.safety_margin_tokens));
     if upper > hard {
+        let breakdown = request_budget_breakdown(messages, tools);
         return Err(Failure::context_budget(format!(
-            "request estimate {upper} exceeds hard input budget {hard} (estimator={})",
-            profile.estimator_id
+            "request estimate {upper} exceeds hard input budget {hard} (estimator={}; {breakdown})",
+            profile.estimator_id,
         )));
     }
     Ok(())
+}
+
+fn request_budget_breakdown(messages: &[Message], tools: &[ToolSpec]) -> String {
+    let mut bytes = [0u64; 5];
+    let mut counts = [0u64; 5];
+    for message in messages {
+        let index = match message.role.as_str() {
+            "system" => 0,
+            "user" => 1,
+            "assistant" => 2,
+            "tool" => 3,
+            _ => 4,
+        };
+        counts[index] += 1;
+        bytes[index] = bytes[index].saturating_add(
+            serde_json::to_vec(message).map_or(u64::MAX / 2, |value| value.len() as u64),
+        );
+    }
+    let tool_schema_bytes =
+        serde_json::to_vec(tools).map_or(u64::MAX / 2, |value| value.len() as u64);
+    format!(
+        "message_bytes={{system:{},user:{},assistant:{},tool:{},other:{}}}; message_counts={{system:{},user:{},assistant:{},tool:{},other:{}}}; tool_schema_bytes={tool_schema_bytes}; tool_count={}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3],
+        counts[4],
+        tools.len()
+    )
 }
 
 /// Run one model advancement step, preferring the streaming path when the
@@ -2470,7 +2551,7 @@ async fn execute_batch(
 fn detail_get_spec() -> ToolSpec {
     ToolSpec {
         name: "mako__core__detail_get".into(),
-        description: "Read a bounded byte range from a DetailBook fact referenced by this task"
+        description: "Read DetailBook bytes. Per-run cumulative cap: 25% of hard input budget; exhaustion is non-retryable this run."
             .into(),
         parameters: serde_json::json!({
             "type": "object",
@@ -2528,12 +2609,20 @@ fn execute_detail_get(inner: &EngineInner, run_id: &str, args: &Value) -> ToolOu
             - options.context_profile.reserved_output_tokens,
     );
     let page_budget = hard / 4;
-    let applied_limit = limit.min(48 * 1024).min(page_budget) as usize;
     let mut usage = lock(&inner.detail_page_in);
     let used = usage.entry(run_id.to_owned()).or_default();
-    if used.saturating_add(applied_limit as u64) > page_budget {
-        return ToolOutput::error(DetailKind::ToolError, "context_budget_exceeded");
+    let remaining = page_budget.saturating_sub(*used);
+    if remaining == 0 {
+        let content = serde_json::json!({
+            "error": "context_budget_exceeded",
+            "retryable": false,
+            "remaining_bytes": 0,
+            "guidance": "Use the available preview/result; do not retry detail_get in this run."
+        });
+        return ToolOutput::error(DetailKind::ToolError, content.to_string())
+            .with_error_reason(ErrorReason::ContextBudgetExceeded);
     }
+    let applied_limit = limit.min(48 * 1024).min(remaining) as usize;
     let (slice, total) =
         match lock(&inner.detailbook).get_slice_verified(key, offset, applied_limit) {
             Ok(result) => result,
@@ -3905,6 +3994,212 @@ mod tests {
         assert!(check_request_budget(&engine.inner, &messages, &[], &options).is_ok());
     }
 
+    #[test]
+    fn working_view_desktop_sized_batch_has_fitting_complete_zero_preview_protocol() {
+        let dir = tempdir().unwrap();
+        let mut config = EngineConfig::new(dir.path());
+        config.system_prompt = "s".repeat(315);
+        let engine = Engine::new(config, Arc::new(TextModel), ToolRegistry::new()).unwrap();
+        let options = engine
+            .inner
+            .resolve_run_options(&RunOptions::default())
+            .unwrap();
+        let goal = "u".repeat(743);
+        engine
+            .inner
+            .append(TaskEvent::RunStarted {
+                run_id: "run".into(),
+                goal,
+                images: Vec::new(),
+                run_number: 1,
+                run_options: Some(options.clone()),
+            })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 1 })
+            .unwrap();
+        let calls = vec![
+            crate::model::ToolCall::new("call-1", "test__read", serde_json::json!({})),
+            crate::model::ToolCall::new("call-2", "test__read", serde_json::json!({})),
+        ];
+        engine
+            .inner
+            .append(TaskEvent::AssistantAction {
+                turn_id: 1,
+                text: None,
+                tool_calls: calls,
+            })
+            .unwrap();
+        for (call_id, bytes) in [("call-1", 569), ("call-2", 10_497)] {
+            let detail = engine
+                .inner
+                .put_detail(DetailKind::Generic, &vec![b'x'; bytes])
+                .unwrap();
+            engine
+                .inner
+                .append(TaskEvent::ToolResulted {
+                    turn_id: 1,
+                    call_id: call_id.into(),
+                    detail,
+                    is_error: false,
+                    partial: None,
+                })
+                .unwrap();
+        }
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 2 })
+            .unwrap();
+
+        let mut tools = vec![ToolSpec {
+            name: "test__read".into(),
+            description: String::new(),
+            parameters: serde_json::json!({"type": "object"}),
+            idempotent: true,
+        }];
+        let base_tool_bytes = serde_json::to_vec(&tools).unwrap().len();
+        tools[0].description = "d".repeat(4_396 - base_tool_bytes);
+        assert_eq!(serde_json::to_vec(&tools).unwrap().len(), 4_396);
+
+        let entries = engine.inner.replay().unwrap();
+        let full = render_working_view_with_detail_preview(
+            &engine.inner,
+            &entries,
+            &HashSet::new(),
+            1,
+            MAX_INLINE_BYTES,
+            true,
+        )
+        .unwrap();
+        let full_failure =
+            check_request_budget(&engine.inner, &full, &tools, &options).unwrap_err();
+        assert_eq!(full_failure.reason, ErrorReason::ContextBudgetExceeded);
+        assert!(full_failure.message.contains("message_bytes={system:"));
+        assert!(full_failure.message.contains("message_counts={system:"));
+        assert!(full_failure.message.contains("tool_schema_bytes=4396"));
+        assert!(full_failure.message.contains("tool_count=1"));
+        assert!(!full_failure.message.contains(&"u".repeat(100)));
+        let minimal = render_working_view_with_detail_preview(
+            &engine.inner,
+            &entries,
+            &HashSet::new(),
+            1,
+            0,
+            true,
+        )
+        .unwrap();
+        assert!(check_request_budget(&engine.inner, &minimal, &tools, &options).is_ok());
+        assert!(minimal
+            .iter()
+            .filter(|message| message.role == "tool")
+            .all(|message| message
+                .text_content()
+                .unwrap()
+                .starts_with("\n\n[truncated: full result")));
+
+        let messages = fitting_working_view(
+            &engine.inner,
+            &entries,
+            &HashSet::new(),
+            1,
+            &tools,
+            &options,
+        )
+        .unwrap()
+        .expect("the complete tool batch should fit after removing result previews");
+        assert!(check_request_budget(&engine.inner, &messages, &tools, &options).is_ok());
+        let assistant = messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .unwrap();
+        assert_eq!(assistant.tool_calls.len(), 2);
+        let tool_messages: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .collect();
+        assert_eq!(tool_messages.len(), 2);
+        assert_eq!(tool_messages[0].tool_call_id.as_deref(), Some("call-1"));
+        assert_eq!(tool_messages[1].tool_call_id.as_deref(), Some("call-2"));
+        assert!(tool_messages.iter().all(|message| message
+            .text_content()
+            .unwrap()
+            .contains("[truncated: full result")));
+    }
+
+    #[test]
+    fn working_view_omits_optional_summary_before_dropping_recent_turns() {
+        let dir = tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let mut options = engine
+            .inner
+            .resolve_run_options(&RunOptions::default())
+            .unwrap();
+        options.context_profile.effective_context_tokens = 4_096;
+        options.context_profile.reserved_output_tokens = 512;
+        engine
+            .inner
+            .append(TaskEvent::RunStarted {
+                run_id: "run".into(),
+                goal: "continue editing".into(),
+                images: Vec::new(),
+                run_number: 1,
+                run_options: Some(options.clone()),
+            })
+            .unwrap();
+        for turn_id in 1..=8 {
+            engine
+                .inner
+                .append(TaskEvent::TurnStarted { turn_id })
+                .unwrap();
+            engine
+                .inner
+                .append(TaskEvent::AssistantAction {
+                    turn_id,
+                    text: Some(format!("answer {turn_id}")),
+                    tool_calls: Vec::new(),
+                })
+                .unwrap();
+        }
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 9 })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::ContextCompacted {
+                version: 1,
+                compaction_id: "compact-1".into(),
+                for_run_id: "run".into(),
+                covered_seq: SeqRange { start: 1, end: 5 },
+                summary: "s".repeat(5_000),
+                source_detail_refs: Vec::new(),
+                estimator_id: options.context_profile.estimator_id.clone(),
+                summary_generation: 1,
+            })
+            .unwrap();
+
+        let entries = engine.inner.replay().unwrap();
+        let messages =
+            fitting_working_view(&engine.inner, &entries, &HashSet::new(), 6, &[], &options)
+                .unwrap()
+                .expect("recent turns fit after omitting an optional older summary");
+        assert!(!messages.iter().any(|message| {
+            message
+                .text_content()
+                .is_some_and(|text| text.starts_with("Earlier task history summary:"))
+        }));
+        let answers: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .filter_map(Message::text_content)
+            .collect();
+        assert_eq!(answers.len(), 6);
+        assert_eq!(answers.first().map(String::as_str), Some("answer 3"));
+        assert_eq!(answers.last().map(String::as_str), Some("answer 8"));
+        assert!(check_request_budget(&engine.inner, &messages, &[], &options).is_ok());
+    }
+
     #[tokio::test]
     async fn working_view_persists_and_reuses_a_summary_checkpoint() {
         let dir = tempdir().unwrap();
@@ -4024,5 +4319,92 @@ mod tests {
         );
         assert!(denied.is_error);
         assert!(String::from_utf8_lossy(&denied.content).contains("not authorized"));
+    }
+
+    #[test]
+    fn detail_get_clamps_to_remaining_run_budget_and_reports_terminal_exhaustion() {
+        let dir = tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let options = engine
+            .inner
+            .resolve_run_options(&RunOptions::default())
+            .unwrap();
+        let hard = options.context_profile.effective_context_tokens
+            - options.context_profile.reserved_output_tokens;
+        let page_budget = u64::from(hard / 4);
+        engine
+            .inner
+            .append(TaskEvent::RunStarted {
+                run_id: "run".into(),
+                goal: "goal".into(),
+                images: Vec::new(),
+                run_number: 1,
+                run_options: Some(options),
+            })
+            .unwrap();
+        let detail = engine
+            .inner
+            .put_detail(
+                DetailKind::Generic,
+                &vec![b'x'; usize::try_from(page_budget + 1_000).unwrap()],
+            )
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::ToolResulted {
+                turn_id: 1,
+                call_id: "source".into(),
+                detail: detail.clone(),
+                is_error: false,
+                partial: None,
+            })
+            .unwrap();
+
+        let first_limit = page_budget - 100;
+        let first = execute_detail_get(
+            &engine.inner,
+            "run",
+            &serde_json::json!({"key": detail.key, "offset": 0, "limit": first_limit}),
+        );
+        let first_value: Value = serde_json::from_slice(&first.content).unwrap();
+        assert_eq!(first_value["applied_bytes"], first_limit);
+
+        let second = execute_detail_get(
+            &engine.inner,
+            "run",
+            &serde_json::json!({"key": detail.key, "offset": first_limit, "limit": 500}),
+        );
+        let second_value: Value = serde_json::from_slice(&second.content).unwrap();
+        assert_eq!(second_value["applied_bytes"], 100);
+        assert_eq!(
+            first_value["applied_bytes"].as_u64().unwrap()
+                + second_value["applied_bytes"].as_u64().unwrap(),
+            page_budget
+        );
+
+        for _ in 0..2 {
+            let exhausted = execute_detail_get(
+                &engine.inner,
+                "run",
+                &serde_json::json!({"key": detail.key, "offset": page_budget, "limit": 1}),
+            );
+            assert!(exhausted.is_error);
+            assert_eq!(
+                exhausted.error_reason,
+                Some(ErrorReason::ContextBudgetExceeded)
+            );
+            let exhausted_value: Value = serde_json::from_slice(&exhausted.content).unwrap();
+            assert_eq!(exhausted_value["error"], "context_budget_exceeded");
+            assert_eq!(exhausted_value["retryable"], false);
+            assert_eq!(exhausted_value["remaining_bytes"], 0);
+            assert!(exhausted_value["guidance"]
+                .as_str()
+                .unwrap()
+                .contains("do not retry"));
+        }
+
+        let description = detail_get_spec().description;
+        assert!(description.contains("25%"));
+        assert!(description.contains("non-retryable"));
     }
 }

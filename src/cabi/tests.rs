@@ -593,6 +593,289 @@ fn host_tool_cabi_http_round_trip_preserves_protocol_under_context_budget() {
 }
 
 #[test]
+fn host_tool_cabi_http_round_trip_preserves_multiple_results_and_errors() {
+    let tool_calls: Vec<_> = (1..=4)
+        .map(|index| {
+            json!({
+                "index": index - 1,
+                "id": format!("call-{index}"),
+                "type": "function",
+                "function": {
+                    "name": "test__inspect",
+                    "arguments": format!(r#"{{"step":{index}}}"#)
+                }
+            })
+        })
+        .collect();
+    let first = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": tool_calls},
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let second = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"content": "multi-tool complete"},
+            "finish_reason": "stop"
+        }]
+    });
+    let stream_body = |chunk: Value| format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    let (base_url, requests, server) =
+        local_stream_server_with_bodies(vec![stream_body(first), stream_body(second)]);
+    let temp = TempDir::new().unwrap();
+    let config = json!({
+        "taskdir": temp.path().join("task").to_string_lossy(),
+        "base_url": base_url,
+        "model": "fake-multi-tool",
+        "builtin_tools": false
+    })
+    .to_string();
+    let key = b"fake-tool-key";
+    let mut engine = ptr::null_mut();
+    assert_eq!(
+        mako_engine_create_with_api_key(
+            config.as_ptr(),
+            config.len(),
+            key.as_ptr(),
+            key.len(),
+            &mut engine,
+        ),
+        MAKO_OK
+    );
+    assert_eq!(
+        mako_register_host_tools(
+            engine,
+            TEST_HOST_MANIFEST.as_ptr(),
+            TEST_HOST_MANIFEST.len(),
+        ),
+        MAKO_OK
+    );
+    let mut run = ptr::null_mut();
+    assert_eq!(
+        mako_submit(engine, b"inspect".as_ptr(), 7, &mut run),
+        MAKO_OK
+    );
+
+    for index in 1..=4 {
+        let request = wait_host_message(engine);
+        assert_eq!(request["call_id"], format!("call-{index}"));
+        let result = if index == 3 {
+            json!({
+                "ok": false,
+                "error": {
+                    "code": "failed",
+                    "message": "fixture failure",
+                    "retryable": false,
+                    "details": {"step": index}
+                }
+            })
+        } else {
+            json!({
+                "ok": true,
+                "content": {"step": index, "status": "ok"},
+                "summary": format!("step {index} complete")
+            })
+        }
+        .to_string();
+        let request_id = request["request_id"].as_str().unwrap();
+        assert_eq!(
+            mako_complete_host_tool(
+                engine,
+                request_id.as_ptr(),
+                request_id.len(),
+                result.as_ptr(),
+                result.len(),
+            ),
+            MAKO_OK
+        );
+    }
+
+    let events = drain_until_closed(run);
+    assert!(events.iter().any(|event| {
+        event_type(event) == "done" && event["event"]["answer"] == "multi-tool complete"
+    }));
+    assert!(events.iter().any(|event| {
+        event_type(event) == "action_result"
+            && event["event"]["call_id"] == "call-3"
+            && event["event"]["is_error"] == true
+    }));
+    mako_run_destroy(run);
+    mako_engine_destroy(engine);
+    server.join().unwrap();
+
+    let captured: Vec<_> = requests.try_iter().collect();
+    assert_eq!(captured.len(), 2);
+    let second_request: Value = serde_json::from_str(&captured[1].body).unwrap();
+    let messages = second_request["messages"].as_array().unwrap();
+    let assistant = messages
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap();
+    assert_eq!(assistant["tool_calls"].as_array().unwrap().len(), 4);
+    let tools: Vec<_> = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(tools.len(), 4);
+    for (index, tool) in tools.iter().enumerate() {
+        assert_eq!(tool["tool_call_id"], format!("call-{}", index + 1));
+    }
+    assert!(tools[2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("fixture failure"));
+}
+
+#[test]
+fn host_tool_cabi_compaction_omits_oversized_summary_before_recent_protocol() {
+    let stream_body = |chunk: Value| format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    let mut responses = Vec::new();
+    for index in 1..=7 {
+        let chunk = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": format!("call-{index}"),
+                        "type": "function",
+                        "function": {
+                            "name": "test__inspect",
+                            "arguments": format!(r#"{{"step":{index}}}"#)
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        responses.push(LocalHttpResponse {
+            content_type: "text/event-stream",
+            body: stream_body(chunk),
+        });
+    }
+    responses.push(LocalHttpResponse {
+        content_type: "application/json",
+        body: json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": format!("oversized older summary {}", "s".repeat(12_000))
+                },
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string(),
+    });
+    responses.push(LocalHttpResponse {
+        content_type: "text/event-stream",
+        body: stream_body(json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "compaction recovery complete"},
+                "finish_reason": "stop"
+            }]
+        })),
+    });
+    let (base_url, requests, server) = local_http_server_with_responses(responses);
+
+    let temp = TempDir::new().unwrap();
+    let config = json!({
+        "taskdir": temp.path().join("task").to_string_lossy(),
+        "base_url": base_url,
+        "model": "fake-compaction-model",
+        "builtin_tools": false
+    })
+    .to_string();
+    let key = b"fake-tool-key";
+    let mut engine = ptr::null_mut();
+    assert_eq!(
+        mako_engine_create_with_api_key(
+            config.as_ptr(),
+            config.len(),
+            key.as_ptr(),
+            key.len(),
+            &mut engine,
+        ),
+        MAKO_OK
+    );
+    assert_eq!(
+        mako_register_host_tools(
+            engine,
+            TEST_HOST_MANIFEST.as_ptr(),
+            TEST_HOST_MANIFEST.len(),
+        ),
+        MAKO_OK
+    );
+    let mut run = ptr::null_mut();
+    assert_eq!(
+        mako_submit(engine, b"inspect repeatedly".as_ptr(), 18, &mut run),
+        MAKO_OK
+    );
+
+    for index in 1..=7 {
+        let request = wait_host_message(engine);
+        assert_eq!(request["call_id"], format!("call-{index}"));
+        let result = json!({
+            "ok": true,
+            "content": {"step": index, "status": "ok"},
+            "summary": format!("step {index} complete")
+        })
+        .to_string();
+        let request_id = request["request_id"].as_str().unwrap();
+        assert_eq!(
+            mako_complete_host_tool(
+                engine,
+                request_id.as_ptr(),
+                request_id.len(),
+                result.as_ptr(),
+                result.len(),
+            ),
+            MAKO_OK
+        );
+    }
+
+    let events = drain_until_closed(run);
+    assert!(events.iter().any(|event| {
+        event_type(event) == "done" && event["event"]["answer"] == "compaction recovery complete"
+    }));
+    mako_run_destroy(run);
+    mako_engine_destroy(engine);
+    server.join().unwrap();
+
+    let captured: Vec<_> = requests.try_iter().collect();
+    assert_eq!(captured.len(), 9);
+    let compaction_request: Value = serde_json::from_str(&captured[7].body).unwrap();
+    assert_eq!(compaction_request["stream"], false);
+    assert!(compaction_request.get("tools").is_none());
+    let final_request: Value = serde_json::from_str(&captured[8].body).unwrap();
+    assert_eq!(final_request["stream"], true);
+    let messages = final_request["messages"].as_array().unwrap();
+    assert!(!messages.iter().any(|message| {
+        message["content"]
+            .as_str()
+            .is_some_and(|content| content.starts_with("Earlier task history summary:"))
+    }));
+    let assistant_calls: Vec<_> = messages
+        .iter()
+        .filter(|message| message["role"] == "assistant" && message.get("tool_calls").is_some())
+        .collect();
+    let tool_results: Vec<_> = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(assistant_calls.len(), 6);
+    assert_eq!(tool_results.len(), 6);
+    for (index, (assistant, tool)) in assistant_calls.iter().zip(&tool_results).enumerate() {
+        let expected = format!("call-{}", index + 2);
+        assert_eq!(assistant["tool_calls"][0]["id"], expected);
+        assert_eq!(tool["tool_call_id"], expected);
+    }
+}
+
+#[test]
 fn invalid_manifest_is_atomic_and_does_not_consume_registration() {
     let dir = TempDir::new().unwrap();
     let model = ScriptModel::new(vec![ModelReply::text("done")]);
@@ -836,6 +1119,11 @@ struct CapturedHttpRequest {
     body: String,
 }
 
+struct LocalHttpResponse {
+    content_type: &'static str,
+    body: String,
+}
+
 fn local_stream_server(
     request_count: usize,
 ) -> (
@@ -857,12 +1145,42 @@ fn local_stream_server_with_bodies(
     mpsc::Receiver<CapturedHttpRequest>,
     thread::JoinHandle<()>,
 ) {
+    local_http_server_with_responses(
+        response_bodies
+            .into_iter()
+            .map(|body| LocalHttpResponse {
+                content_type: "text/event-stream",
+                body,
+            })
+            .collect(),
+    )
+}
+
+fn local_http_server_with_responses(
+    responses: Vec<LocalHttpResponse>,
+) -> (
+    String,
+    mpsc::Receiver<CapturedHttpRequest>,
+    thread::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let (sender, receiver) = mpsc::channel();
     let handle = thread::spawn(move || {
-        for response_body in response_bodies {
-            let (mut stream, _) = listener.accept().unwrap();
+        for response in responses {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "fake provider request timed out");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("fake provider accept failed: {err}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
             let mut bytes = Vec::new();
             let (header_end, content_length) = loop {
                 let mut chunk = [0u8; 4096];
@@ -909,9 +1227,10 @@ fn local_stream_server_with_bodies(
                 .unwrap();
 
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                response_body.len(),
-                response_body
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.content_type,
+                response.body.len(),
+                response.body
             );
             stream.write_all(response.as_bytes()).unwrap();
         }
