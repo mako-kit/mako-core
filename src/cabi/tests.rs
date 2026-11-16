@@ -460,6 +460,139 @@ fn host_tool_cabi_round_trip_preserves_structured_result_and_abi_state() {
 }
 
 #[test]
+fn host_tool_cabi_http_round_trip_preserves_protocol_under_context_budget() {
+    let first = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call-table",
+                    "type": "function",
+                    "function": {
+                        "name": "test__inspect",
+                        "arguments": "{\"project\":\"demo\"}"
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let second = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"content": "SDK table completed"},
+            "finish_reason": "stop"
+        }]
+    });
+    let stream_body = |chunk: Value| format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    let (base_url, requests, server) =
+        local_stream_server_with_bodies(vec![stream_body(first), stream_body(second)]);
+
+    let temp = TempDir::new().unwrap();
+    let config = json!({
+        "taskdir": temp.path().join("task").to_string_lossy(),
+        "base_url": base_url,
+        "model": "fake-tool-model",
+        "builtin_tools": false
+    })
+    .to_string();
+    let key = b"fake-tool-key";
+    let mut engine = ptr::null_mut();
+    assert_eq!(
+        mako_engine_create_with_api_key(
+            config.as_ptr(),
+            config.len(),
+            key.as_ptr(),
+            key.len(),
+            &mut engine,
+        ),
+        MAKO_OK
+    );
+    assert_eq!(
+        mako_register_host_tools(
+            engine,
+            TEST_HOST_MANIFEST.as_ptr(),
+            TEST_HOST_MANIFEST.len(),
+        ),
+        MAKO_OK
+    );
+
+    let goal = b"generate the table";
+    let mut run = ptr::null_mut();
+    assert_eq!(
+        mako_submit(engine, goal.as_ptr(), goal.len(), &mut run),
+        MAKO_OK
+    );
+    let request = wait_host_message(engine);
+    assert_eq!(request["call_id"], "call-table");
+    assert_eq!(request["tool"], "test__inspect");
+    assert_eq!(request["arguments"]["project"], "demo");
+
+    let result = json!({
+        "ok": true,
+        "content": {
+            "tableLengthMm": 1250,
+            "zz_payload": "x".repeat(20_000)
+        },
+        "summary": "generated table at 1250 mm"
+    })
+    .to_string();
+    let request_id = request["request_id"].as_str().unwrap();
+    assert_eq!(
+        mako_complete_host_tool(
+            engine,
+            request_id.as_ptr(),
+            request_id.len(),
+            result.as_ptr(),
+            result.len(),
+        ),
+        MAKO_OK
+    );
+
+    let events = drain_until_closed(run);
+    assert!(events.iter().any(|event| {
+        event_type(event) == "done" && event["event"]["answer"] == "SDK table completed"
+    }));
+    mako_run_destroy(run);
+    mako_engine_destroy(engine);
+    server.join().unwrap();
+
+    let captured: Vec<_> = requests.try_iter().collect();
+    assert_eq!(captured.len(), 2);
+    assert!(captured
+        .iter()
+        .all(|request| request.authorization == "Bearer fake-tool-key"));
+    let second_request: Value = serde_json::from_str(&captured[1].body).unwrap();
+    let messages = second_request["messages"].as_array().unwrap();
+    let assistant_index = messages
+        .iter()
+        .position(|message| message["role"] == "assistant")
+        .unwrap();
+    let tool_index = messages
+        .iter()
+        .position(|message| message["role"] == "tool")
+        .unwrap();
+    assert!(assistant_index < tool_index);
+    let assistant = &messages[assistant_index];
+    assert_eq!(assistant["tool_calls"][0]["id"], "call-table");
+    assert_eq!(
+        assistant["tool_calls"][0]["function"]["name"],
+        "test__inspect"
+    );
+    assert_eq!(
+        assistant["tool_calls"][0]["function"]["arguments"],
+        r#"{"project":"demo"}"#
+    );
+    let tool = &messages[tool_index];
+    assert_eq!(tool["tool_call_id"], "call-table");
+    assert!(
+        tool["content"].as_str().unwrap().contains("1250"),
+        "tool message lost the result preview: {tool}"
+    );
+}
+
+#[test]
 fn invalid_manifest_is_atomic_and_does_not_consume_registration() {
     let dir = TempDir::new().unwrap();
     let model = ScriptModel::new(vec![ModelReply::text("done")]);
@@ -710,11 +843,25 @@ fn local_stream_server(
     mpsc::Receiver<CapturedHttpRequest>,
     thread::JoinHandle<()>,
 ) {
+    let response_body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    local_stream_server_with_bodies(vec![response_body.to_owned(); request_count])
+}
+
+fn local_stream_server_with_bodies(
+    response_bodies: Vec<String>,
+) -> (
+    String,
+    mpsc::Receiver<CapturedHttpRequest>,
+    thread::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (sender, receiver) = mpsc::channel();
     let handle = thread::spawn(move || {
-        for _ in 0..request_count {
+        for response_body in response_bodies {
             let (mut stream, _) = listener.accept().unwrap();
             let mut bytes = Vec::new();
             let (header_end, content_length) = loop {
@@ -761,10 +908,6 @@ fn local_stream_server(
                 })
                 .unwrap();
 
-            let response_body = concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
-                "data: [DONE]\n\n"
-            );
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 response_body.len(),

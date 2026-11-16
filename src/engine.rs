@@ -1911,12 +1911,61 @@ async fn prepare_working_view(
 
     let entries = inner.replay()?;
     for keep_turns in (1..=6).rev() {
-        let messages = render_working_view(inner, &entries, exempt, keep_turns)?;
-        if check_request_budget(inner, &messages, tools, run_options).is_ok() {
+        if let Some(messages) =
+            fitting_working_view(inner, &entries, exempt, keep_turns, tools, run_options)?
+        {
             return Ok(messages);
         }
     }
     render_working_view(inner, &entries, exempt, 1)
+}
+
+fn fitting_working_view(
+    inner: &EngineInner,
+    entries: &[Journaled],
+    exempt: &HashSet<(u32, String)>,
+    keep_turns: usize,
+    tools: &[ToolSpec],
+    run_options: &ResolvedRunOptions,
+) -> Result<Option<Vec<Message>>, EngineError> {
+    let full = render_working_view_with_detail_preview(
+        inner,
+        entries,
+        exempt,
+        keep_turns,
+        MAX_INLINE_BYTES,
+    )?;
+    if check_request_budget(inner, &full, tools, run_options).is_ok() {
+        return Ok(Some(full));
+    }
+
+    // Preserve complete tool-call batches and shrink only their DetailBook
+    // previews. A zero-byte preview still carries the durable detail ref.
+    let minimal = render_working_view_with_detail_preview(inner, entries, exempt, keep_turns, 0)?;
+    if check_request_budget(inner, &minimal, tools, run_options).is_err() {
+        return Ok(None);
+    }
+
+    let mut best = minimal;
+    let mut low = 0usize;
+    let mut high = MAX_INLINE_BYTES;
+    while low < high {
+        let candidate_limit = low + (high - low).div_ceil(2);
+        let candidate = render_working_view_with_detail_preview(
+            inner,
+            entries,
+            exempt,
+            keep_turns,
+            candidate_limit,
+        )?;
+        if check_request_budget(inner, &candidate, tools, run_options).is_ok() {
+            low = candidate_limit;
+            best = candidate;
+        } else {
+            high = candidate_limit - 1;
+        }
+    }
+    Ok(Some(best))
 }
 
 fn estimate_journal_upper(
@@ -1951,13 +2000,27 @@ struct WorkingViewPlan {
 }
 
 fn working_view_plan(entries: &[Journaled], keep_turns: usize) -> WorkingViewPlan {
-    let turn_indexes: Vec<_> = entries
+    let mut turn_indexes: Vec<_> = entries
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
             matches!(entry.event, TaskEvent::TurnStarted { .. }).then_some(index)
         })
         .collect();
+
+    // The latest TurnStarted has no AssistantAction yet while its request is
+    // being prepared. It is mandatory context, not one of the completed turns
+    // governed by keep_turns.
+    if turn_indexes.last().is_some_and(|turn_index| {
+        !entries[*turn_index + 1..].iter().any(|entry| {
+            matches!(
+                entry.event,
+                TaskEvent::AssistantAction { .. } | TaskEvent::RunFinished { .. }
+            )
+        })
+    }) {
+        turn_indexes.pop();
+    }
     if turn_indexes.len() <= keep_turns {
         return WorkingViewPlan {
             selected: entries.to_vec(),
@@ -1988,12 +2051,23 @@ fn render_working_view(
     exempt: &HashSet<(u32, String)>,
     keep_turns: usize,
 ) -> Result<Vec<Message>, EngineError> {
+    render_working_view_with_detail_preview(inner, entries, exempt, keep_turns, MAX_INLINE_BYTES)
+}
+
+fn render_working_view_with_detail_preview(
+    inner: &EngineInner,
+    entries: &[Journaled],
+    exempt: &HashSet<(u32, String)>,
+    keep_turns: usize,
+    detail_preview_bytes: usize,
+) -> Result<Vec<Message>, EngineError> {
     let plan = working_view_plan(entries, keep_turns);
     let summary = plan
         .older_range
         .and_then(|range| latest_compaction(entries, range.end))
         .map(|(_, _, summary)| summary.to_owned());
-    let mut messages = hydrate(inner, &plan.selected, exempt)?;
+    let mut messages =
+        hydrate_with_detail_preview(inner, &plan.selected, exempt, detail_preview_bytes)?;
     if let Some(summary) = summary {
         let position = usize::from(
             messages
@@ -2665,6 +2739,15 @@ fn hydrate(
     entries: &[Journaled],
     exempt: &HashSet<(u32, String)>,
 ) -> Result<Vec<Message>, EngineError> {
+    hydrate_with_detail_preview(inner, entries, exempt, MAX_INLINE_BYTES)
+}
+
+fn hydrate_with_detail_preview(
+    inner: &EngineInner,
+    entries: &[Journaled],
+    exempt: &HashSet<(u32, String)>,
+    detail_preview_bytes: usize,
+) -> Result<Vec<Message>, EngineError> {
     let mut messages = Vec::new();
     if !inner.config.disable_system_prompt {
         let prompt = crate::prompt::compose(
@@ -2706,7 +2789,7 @@ fn hydrate(
                     if let Some((detail, content)) = results.get(&key) {
                         messages.push(Message::tool(
                             call.call_id.clone(),
-                            render_detail(content, detail),
+                            render_detail_with_limit(content, detail, detail_preview_bytes),
                         ));
                     } else if !exempt.contains(&key) {
                         let content = if rejected.contains(&key) {
@@ -2725,7 +2808,7 @@ fn hydrate(
                 let content = lock(&inner.detailbook).get(&detail.key)?;
                 messages.push(Message::tool(
                     call_id.clone(),
-                    render_detail(&content, detail),
+                    render_detail_with_limit(&content, detail, detail_preview_bytes),
                 ));
                 index += 1;
             }
@@ -2823,10 +2906,14 @@ fn last_message_is_same_answer(messages: &[Message], text: &str) -> bool {
 }
 
 fn render_detail(content: &[u8], detail: &DetailRef) -> String {
-    if content.len() <= MAX_INLINE_BYTES {
+    render_detail_with_limit(content, detail, MAX_INLINE_BYTES)
+}
+
+fn render_detail_with_limit(content: &[u8], detail: &DetailRef, limit: usize) -> String {
+    if content.len() <= limit {
         return String::from_utf8_lossy(content).into_owned();
     }
-    let preview = String::from_utf8_lossy(&content[..MAX_INLINE_BYTES]);
+    let preview = String::from_utf8_lossy(&content[..limit]);
     format!(
         "{preview}\n\n[truncated: full result is {} bytes in DetailBook; key={}; kind={:?}]",
         detail.bytes, detail.key, detail.kind
@@ -3693,6 +3780,129 @@ mod tests {
                 .count(),
             6
         );
+    }
+
+    #[test]
+    fn working_view_plan_keeps_open_turn_in_addition_to_completed_window() {
+        let mut entries = vec![Journaled {
+            seq: 1,
+            event: TaskEvent::RunStarted {
+                run_id: "run".into(),
+                goal: "goal".into(),
+                images: Vec::new(),
+                run_number: 1,
+                run_options: None,
+            },
+        }];
+        for turn_id in 1..=3 {
+            entries.push(Journaled {
+                seq: entries.len() as u64 + 1,
+                event: TaskEvent::TurnStarted { turn_id },
+            });
+            entries.push(Journaled {
+                seq: entries.len() as u64 + 1,
+                event: TaskEvent::AssistantAction {
+                    turn_id,
+                    text: Some(format!("answer {turn_id}")),
+                    tool_calls: Vec::new(),
+                },
+            });
+        }
+        entries.push(Journaled {
+            seq: entries.len() as u64 + 1,
+            event: TaskEvent::TurnStarted { turn_id: 4 },
+        });
+
+        let plan = working_view_plan(&entries, 1);
+        let kept_turns: Vec<_> = plan
+            .selected
+            .iter()
+            .filter_map(|entry| match entry.event {
+                TaskEvent::TurnStarted { turn_id } => Some(turn_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kept_turns, vec![3, 4]);
+    }
+
+    #[test]
+    fn working_view_shrinks_detail_preview_without_dropping_tool_protocol() {
+        let dir = tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let mut options = engine
+            .inner
+            .resolve_run_options(&RunOptions::default())
+            .unwrap();
+        options.context_profile.effective_context_tokens = 4_096;
+        options.context_profile.reserved_output_tokens = 512;
+        engine
+            .inner
+            .append(TaskEvent::RunStarted {
+                run_id: "run".into(),
+                goal: "generate table".into(),
+                images: Vec::new(),
+                run_number: 1,
+                run_options: Some(options.clone()),
+            })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 1 })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::AssistantAction {
+                turn_id: 1,
+                text: None,
+                tool_calls: vec![crate::model::ToolCall::new(
+                    "call-table",
+                    "mako__furniture__generate",
+                    serde_json::json!({"tableLengthMm": 1250}),
+                )],
+            })
+            .unwrap();
+        let content = format!(
+            r#"{{"tableLengthMm":1250,"payload":"{}"}}"#,
+            "x".repeat(20_000)
+        );
+        let detail = engine
+            .inner
+            .put_detail(DetailKind::Generic, content.as_bytes())
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::ToolResulted {
+                turn_id: 1,
+                call_id: "call-table".into(),
+                detail,
+                is_error: false,
+                partial: None,
+            })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 2 })
+            .unwrap();
+
+        let entries = engine.inner.replay().unwrap();
+        let messages =
+            fitting_working_view(&engine.inner, &entries, &HashSet::new(), 1, &[], &options)
+                .unwrap()
+                .expect("mandatory tool protocol should fit with a bounded preview");
+        let assistant = messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .unwrap();
+        assert_eq!(assistant.tool_calls[0].call_id, "call-table");
+        let tool = messages
+            .iter()
+            .find(|message| message.role == "tool")
+            .unwrap();
+        assert_eq!(tool.tool_call_id.as_deref(), Some("call-table"));
+        let tool_text = tool.text_content().unwrap();
+        assert!(tool_text.contains("1250"));
+        assert!(tool_text.contains("truncated: full result"));
+        assert!(check_request_budget(&engine.inner, &messages, &[], &options).is_ok());
     }
 
     #[tokio::test]
