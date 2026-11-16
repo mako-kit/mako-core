@@ -47,6 +47,8 @@ use crate::tools::{
 /// remains in the DetailBook (D3).
 pub const MAX_INLINE_BYTES: usize = 64 * 1024;
 
+const DETAIL_GET_TOOL: &str = "mako__core__detail_get";
+
 /// Configuration for one engine/task directory.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -2371,7 +2373,7 @@ async fn execute_batch(
 
         let started = started_operation(&inner.replay()?, batch.turn_id, &call.call_id);
 
-        if call.name == "mako__core__detail_get" {
+        if call.name == DETAIL_GET_TOOL {
             if started.is_none() {
                 inner.append(TaskEvent::ToolExecutionStarted {
                     turn_id: batch.turn_id,
@@ -2550,7 +2552,7 @@ async fn execute_batch(
 
 fn detail_get_spec() -> ToolSpec {
     ToolSpec {
-        name: "mako__core__detail_get".into(),
+        name: DETAIL_GET_TOOL.into(),
         description: "Read DetailBook bytes. Per-run cumulative cap: 25% of hard input budget; exhaustion is non-retryable this run."
             .into(),
         parameters: serde_json::json!({
@@ -2584,22 +2586,26 @@ fn execute_detail_get(inner: &EngineInner, run_id: &str, args: &Value) -> ToolOu
         Ok(entries) => entries,
         Err(err) => return ToolOutput::error(DetailKind::ToolError, err.to_string()),
     };
-    let authorized = entries.iter().any(|entry| match &entry.event {
-        TaskEvent::ToolResulted { detail, .. } => detail.key == key,
-        TaskEvent::RunStarted { images, .. } => images
-            .iter()
-            .any(|image| matches!(image, ImageSource::Blob { detail, .. } if detail.key == key)),
+    let source_detail = entries.iter().find_map(|entry| match &entry.event {
+        TaskEvent::ToolResulted { detail, .. } if detail.key == key => Some(detail.clone()),
+        TaskEvent::RunStarted { images, .. } => images.iter().find_map(|image| match image {
+            ImageSource::Blob { detail, .. } if detail.key == key => Some(detail.clone()),
+            _ => None,
+        }),
         TaskEvent::ContextCompacted {
             source_detail_refs, ..
-        } => source_detail_refs.iter().any(|detail| detail.key == key),
-        _ => false,
+        } => source_detail_refs
+            .iter()
+            .find(|detail| detail.key == key)
+            .cloned(),
+        _ => None,
     });
-    if !authorized {
+    let Some(source_detail) = source_detail else {
         return ToolOutput::error(
             DetailKind::ToolError,
             "detail_get key is not authorized by this TaskMemo",
         );
-    }
+    };
     let options = match current_run_options(inner, &entries) {
         Ok(options) => options,
         Err(err) => return ToolOutput::error(DetailKind::ToolError, err.to_string()),
@@ -2629,15 +2635,20 @@ fn execute_detail_get(inner: &EngineInner, run_id: &str, args: &Value) -> ToolOu
             Err(err) => return ToolOutput::error(DetailKind::ToolError, err.to_string()),
         };
     *used += slice.len() as u64;
+    let remaining_budget_bytes = page_budget.saturating_sub(*used);
     drop(usage);
     let end = offset.saturating_add(slice.len() as u64).min(total);
     let mut result = serde_json::json!({
+        "detail_ref": source_detail,
         "key": key,
         "offset": offset,
+        "limit": limit,
+        "applied_limit": applied_limit,
         "next_offset": end,
         "eof": end >= total,
         "total_bytes": total,
-        "applied_bytes": slice.len()
+        "applied_bytes": slice.len(),
+        "remaining_budget_bytes": remaining_budget_bytes
     });
     if let Ok(text) = std::str::from_utf8(&slice) {
         result["encoding"] = Value::String("utf8".into());
@@ -2878,7 +2889,12 @@ fn hydrate_with_detail_preview(
                     if let Some((detail, content)) = results.get(&key) {
                         messages.push(Message::tool(
                             call.call_id.clone(),
-                            render_detail_with_limit(content, detail, detail_preview_bytes),
+                            render_tool_result_with_limit(
+                                content,
+                                detail,
+                                &call.name,
+                                detail_preview_bytes,
+                            ),
                         ));
                     } else if !exempt.contains(&key) {
                         let content = if rejected.contains(&key) {
@@ -2996,6 +3012,21 @@ fn last_message_is_same_answer(messages: &[Message], text: &str) -> bool {
 
 fn render_detail(content: &[u8], detail: &DetailRef) -> String {
     render_detail_with_limit(content, detail, MAX_INLINE_BYTES)
+}
+
+fn render_tool_result_with_limit(
+    content: &[u8],
+    detail: &DetailRef,
+    tool_name: &str,
+    limit: usize,
+) -> String {
+    if tool_name == DETAIL_GET_TOOL {
+        // A detail page already carries the original DetailRef and an explicit
+        // byte range. Pointing a truncated page at its own storage blob creates
+        // a nested paging target that can never advance through the source.
+        return String::from_utf8_lossy(content).into_owned();
+    }
+    render_detail_with_limit(content, detail, limit)
 }
 
 fn render_detail_with_limit(content: &[u8], detail: &DetailRef, limit: usize) -> String {
@@ -3574,7 +3605,7 @@ mod tests {
         assert!(entries.iter().any(|entry| matches!(
             &entry.event,
             TaskEvent::RequestSnapshot { tools, run_options, .. }
-                if tools.iter().any(|tool| tool.name == "mako__core__detail_get")
+                if tools.iter().any(|tool| tool.name == DETAIL_GET_TOOL)
                     && run_options.context_profile == ModelContextProfile::default()
         )));
     }
@@ -4406,5 +4437,128 @@ mod tests {
         let description = detail_get_spec().description;
         assert!(description.contains("25%"));
         assert!(description.contains("non-retryable"));
+    }
+
+    #[test]
+    fn detail_get_page_keeps_original_ref_and_is_not_repaged_through_its_response_blob() {
+        let dir = tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let options = engine
+            .inner
+            .resolve_run_options(&RunOptions::default())
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::RunStarted {
+                run_id: "run".into(),
+                goal: "inspect plan".into(),
+                images: Vec::new(),
+                run_number: 1,
+                run_options: Some(options),
+            })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 1 })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::AssistantAction {
+                turn_id: 1,
+                text: None,
+                tool_calls: vec![crate::model::ToolCall::new(
+                    "call-source",
+                    "test__plan",
+                    serde_json::json!({}),
+                )],
+            })
+            .unwrap();
+        let source = "p".repeat(1_107);
+        let source_detail = engine
+            .inner
+            .put_detail(DetailKind::Generic, source.as_bytes())
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::ToolResulted {
+                turn_id: 1,
+                call_id: "call-source".into(),
+                detail: source_detail.clone(),
+                is_error: false,
+                partial: None,
+            })
+            .unwrap();
+
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 2 })
+            .unwrap();
+        let page_args = serde_json::json!({
+            "key": source_detail.key,
+            "offset": 0,
+            "limit": 2_048
+        });
+        engine
+            .inner
+            .append(TaskEvent::AssistantAction {
+                turn_id: 2,
+                text: None,
+                tool_calls: vec![crate::model::ToolCall::new(
+                    "call-page",
+                    DETAIL_GET_TOOL,
+                    page_args.clone(),
+                )],
+            })
+            .unwrap();
+        let page = execute_detail_get(&engine.inner, "run", &page_args);
+        assert!(!page.is_error);
+        assert!(page.content.len() > 256);
+        let page_detail = engine.inner.put_detail(page.kind, &page.content).unwrap();
+        engine
+            .inner
+            .append(TaskEvent::ToolResulted {
+                turn_id: 2,
+                call_id: "call-page".into(),
+                detail: page_detail.clone(),
+                is_error: false,
+                partial: None,
+            })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 3 })
+            .unwrap();
+
+        let entries = engine.inner.replay().unwrap();
+        let messages = render_working_view_with_detail_preview(
+            &engine.inner,
+            &entries,
+            &HashSet::new(),
+            2,
+            256,
+            true,
+        )
+        .unwrap();
+        let page_message = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("call-page"))
+            .unwrap()
+            .text_content()
+            .unwrap();
+        assert!(page_message.len() > 256);
+        assert!(!page_message.contains("[truncated: full result"));
+        assert!(!page_message.contains(&page_detail.key));
+        let value: Value = serde_json::from_str(&page_message).unwrap();
+        assert_eq!(value["detail_ref"]["key"], source_detail.key);
+        assert_eq!(value["detail_ref"]["bytes"], 1_107);
+        assert_eq!(value["key"], source_detail.key);
+        assert_eq!(value["offset"], 0);
+        assert_eq!(value["limit"], 2_048);
+        assert_eq!(value["applied_limit"], 1_792);
+        assert_eq!(value["applied_bytes"], 1_107);
+        assert_eq!(value["next_offset"], 1_107);
+        assert_eq!(value["remaining_budget_bytes"], 685);
+        assert_eq!(value["eof"], true);
+        assert_eq!(value["text"], source);
     }
 }
