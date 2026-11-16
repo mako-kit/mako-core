@@ -2383,7 +2383,12 @@ async fn execute_batch(
                     idempotent: true,
                 })?;
             }
-            let output = execute_detail_get(inner, &emitter.run_id(), &call.args);
+            let output = execute_detail_get_for_call(
+                inner,
+                &emitter.run_id(),
+                Some(&call.call_id),
+                &call.args,
+            );
             record_tool_output(inner, batch, call, output, messages, emitter)?;
             continue;
         }
@@ -2569,7 +2574,17 @@ fn detail_get_spec() -> ToolSpec {
     }
 }
 
+#[cfg(test)]
 fn execute_detail_get(inner: &EngineInner, run_id: &str, args: &Value) -> ToolOutput {
+    execute_detail_get_for_call(inner, run_id, None, args)
+}
+
+fn execute_detail_get_for_call(
+    inner: &EngineInner,
+    run_id: &str,
+    projection: Option<&str>,
+    args: &Value,
+) -> ToolOutput {
     let Some(key) = args.get("key").and_then(Value::as_str) else {
         return ToolOutput::error(DetailKind::ToolError, "detail_get requires string key");
     };
@@ -2615,9 +2630,10 @@ fn execute_detail_get(inner: &EngineInner, run_id: &str, args: &Value) -> ToolOu
             - options.context_profile.reserved_output_tokens,
     );
     let page_budget = hard / 4;
-    let mut usage = lock(&inner.detail_page_in);
-    let used = usage.entry(run_id.to_owned()).or_default();
-    let remaining = page_budget.saturating_sub(*used);
+    let used_before = *lock(&inner.detail_page_in)
+        .entry(run_id.to_owned())
+        .or_default();
+    let remaining = page_budget.saturating_sub(used_before);
     if remaining == 0 {
         let content = serde_json::json!({
             "error": "context_budget_exceeded",
@@ -2628,40 +2644,179 @@ fn execute_detail_get(inner: &EngineInner, run_id: &str, args: &Value) -> ToolOu
         return ToolOutput::error(DetailKind::ToolError, content.to_string())
             .with_error_reason(ErrorReason::ContextBudgetExceeded);
     }
-    let applied_limit = limit.min(48 * 1024).min(remaining) as usize;
-    let (slice, total) =
-        match lock(&inner.detailbook).get_slice_verified(key, offset, applied_limit) {
+    let requested_limit = limit.min(48 * 1024).min(remaining) as usize;
+    let (available, total) =
+        match lock(&inner.detailbook).get_slice_verified(key, offset, requested_limit) {
             Ok(result) => result,
             Err(err) => return ToolOutput::error(DetailKind::ToolError, err.to_string()),
         };
-    *used += slice.len() as u64;
+    let applied_bytes = match projection {
+        Some(call_id) => match fitting_detail_page_bytes(
+            inner,
+            &entries,
+            call_id,
+            &source_detail,
+            offset,
+            limit,
+            &available,
+            total,
+            page_budget,
+            used_before,
+            &options,
+        ) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                let content = serde_json::json!({
+                    "error": "context_budget_exceeded",
+                    "retryable": false,
+                    "remaining_bytes": remaining,
+                    "available_page_bytes": 0,
+                    "guidance": "No detail page fits the minimal legal request; use the available preview/result and do not retry detail_get in this run."
+                });
+                return ToolOutput::error(DetailKind::ToolError, content.to_string())
+                    .with_error_reason(ErrorReason::ContextBudgetExceeded);
+            }
+            Err(err) => return ToolOutput::error(DetailKind::ToolError, err.to_string()),
+        },
+        None => available.len(),
+    };
+    let slice = &available[..applied_bytes];
+    let mut usage = lock(&inner.detail_page_in);
+    let used = usage.entry(run_id.to_owned()).or_default();
+    *used = used.saturating_add(slice.len() as u64);
     let remaining_budget_bytes = page_budget.saturating_sub(*used);
     drop(usage);
+    let content = detail_page_content(
+        &source_detail,
+        key,
+        offset,
+        limit,
+        slice,
+        total,
+        remaining_budget_bytes,
+    );
+    ToolOutput::success(
+        DetailKind::Generic,
+        content,
+        format!("read {} detail bytes", slice.len()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fitting_detail_page_bytes(
+    inner: &EngineInner,
+    entries: &[Journaled],
+    call_id: &str,
+    source_detail: &DetailRef,
+    offset: u64,
+    limit: u64,
+    available: &[u8],
+    total: u64,
+    page_budget: u64,
+    used_before: u64,
+    run_options: &ResolvedRunOptions,
+) -> Result<Option<usize>, EngineError> {
+    // The cumulative page-in cap protects the run as a whole. This second
+    // bound accounts for the serialized page plus the actual fixed tool/schema
+    // overhead of the next request, so callers never have to guess a safe limit.
+    let fits = |bytes: usize| -> Result<bool, EngineError> {
+        let content = detail_page_content(
+            source_detail,
+            &source_detail.key,
+            offset,
+            limit,
+            &available[..bytes],
+            total,
+            page_budget.saturating_sub(used_before.saturating_add(bytes as u64)),
+        );
+        projected_detail_page_fits(inner, entries, call_id, &content, run_options)
+    };
+
+    if fits(available.len())? {
+        return Ok(Some(available.len()));
+    }
+    if available.is_empty() {
+        return Ok(None);
+    }
+    if !fits(1)? {
+        return Ok(None);
+    }
+
+    let mut low = 1usize;
+    let mut high = available.len() - 1;
+    while low < high {
+        let candidate = low + (high - low).div_ceil(2);
+        if fits(candidate)? {
+            low = candidate;
+        } else {
+            high = candidate - 1;
+        }
+    }
+    Ok(Some(low))
+}
+
+fn projected_detail_page_fits(
+    inner: &EngineInner,
+    entries: &[Journaled],
+    call_id: &str,
+    content: &[u8],
+    run_options: &ResolvedRunOptions,
+) -> Result<bool, EngineError> {
+    let exempt = pending_call_keys(entries);
+    let tools = inner.tool_specs();
+    let page = String::from_utf8_lossy(content).into_owned();
+    for keep_turns in (1..=6).rev() {
+        for include_summary in [true, false] {
+            let mut messages = render_working_view_with_detail_preview(
+                inner,
+                entries,
+                &exempt,
+                keep_turns,
+                0,
+                include_summary,
+            )?;
+            messages.push(Message::tool(call_id, page.clone()));
+            if check_request_budget(inner, &messages, &tools, run_options).is_ok() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn detail_page_content(
+    source_detail: &DetailRef,
+    key: &str,
+    offset: u64,
+    limit: u64,
+    slice: &[u8],
+    total: u64,
+    remaining_budget_bytes: u64,
+) -> Vec<u8> {
     let end = offset.saturating_add(slice.len() as u64).min(total);
+    let partial = end < total;
     let mut result = serde_json::json!({
         "detail_ref": source_detail,
         "key": key,
         "offset": offset,
         "limit": limit,
-        "applied_limit": applied_limit,
+        "applied_limit": slice.len(),
         "next_offset": end,
-        "eof": end >= total,
+        "eof": !partial,
+        "partial": partial,
+        "budget_limited": partial && (slice.len() as u64) < limit,
         "total_bytes": total,
         "applied_bytes": slice.len(),
         "remaining_budget_bytes": remaining_budget_bytes
     });
-    if let Ok(text) = std::str::from_utf8(&slice) {
+    if let Ok(text) = std::str::from_utf8(slice) {
         result["encoding"] = Value::String("utf8".into());
         result["text"] = Value::String(text.into());
     } else {
         result["encoding"] = Value::String("base64".into());
         result["data"] = Value::String(STANDARD.encode(slice));
     }
-    ToolOutput::success(
-        DetailKind::Generic,
-        serde_json::to_vec(&result).unwrap_or_default(),
-        format!("read {} detail bytes", result["applied_bytes"]),
-    )
+    serde_json::to_vec(&result).unwrap_or_default()
 }
 
 enum ApprovalPlan {
@@ -4554,11 +4709,214 @@ mod tests {
         assert_eq!(value["key"], source_detail.key);
         assert_eq!(value["offset"], 0);
         assert_eq!(value["limit"], 2_048);
-        assert_eq!(value["applied_limit"], 1_792);
+        assert_eq!(value["applied_limit"], 1_107);
         assert_eq!(value["applied_bytes"], 1_107);
         assert_eq!(value["next_offset"], 1_107);
         assert_eq!(value["remaining_budget_bytes"], 685);
         assert_eq!(value["eof"], true);
+        assert_eq!(value["partial"], false);
+        assert_eq!(value["budget_limited"], false);
         assert_eq!(value["text"], source);
+    }
+
+    #[test]
+    fn detail_get_splits_pages_to_fit_desktop_sized_fixed_overhead_and_allows_save() {
+        let dir = tempdir().unwrap();
+        let mut config = EngineConfig::new(dir.path());
+        config.system_prompt = "s".repeat(315);
+        let engine = Engine::new(config, Arc::new(TextModel), ToolRegistry::new()).unwrap();
+        let manifest = |description: String| {
+            serde_json::json!({
+                "schema_version": 1,
+                "provider": "mako-tools",
+                "tools": [{
+                    "name": "test__read",
+                    "description": description,
+                    "input_schema": {"type": "object"},
+                    "effect": "read_only",
+                    "timeout_ms": 1_000
+                }]
+            })
+            .to_string()
+        };
+        let base_tools = parse_manifest(&manifest("d".into()), engine.inner.host_tools.clone())
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.spec().clone())
+            .chain(std::iter::once(detail_get_spec()))
+            .collect::<Vec<_>>();
+        let base_bytes = serde_json::to_vec(&base_tools).unwrap().len();
+        let description_bytes = 1 + 4_396 - base_bytes;
+        engine
+            .register_host_tools(&manifest("d".repeat(description_bytes)))
+            .unwrap();
+        let tools = engine.inner.tool_specs();
+        assert_eq!(serde_json::to_vec(&tools).unwrap().len(), 4_396);
+
+        let options = engine
+            .inner
+            .resolve_run_options(&RunOptions::default())
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::RunStarted {
+                run_id: "run".into(),
+                goal: "u".repeat(100),
+                images: Vec::new(),
+                run_number: 1,
+                run_options: Some(options.clone()),
+            })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 1 })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::AssistantAction {
+                turn_id: 1,
+                text: None,
+                tool_calls: vec![crate::model::ToolCall::new(
+                    "call-source",
+                    "test__read",
+                    serde_json::json!({}),
+                )],
+            })
+            .unwrap();
+        let source = "p".repeat(1_107);
+        let source_detail = engine
+            .inner
+            .put_detail(DetailKind::Generic, source.as_bytes())
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::ToolResulted {
+                turn_id: 1,
+                call_id: "call-source".into(),
+                detail: source_detail.clone(),
+                is_error: false,
+                partial: None,
+            })
+            .unwrap();
+
+        let mut offset = 0u64;
+        let mut turn_id = 2u32;
+        let mut pages = 0usize;
+        let mut saw_partial = false;
+        while offset < source_detail.bytes {
+            let call_id = format!("call-page-{pages}");
+            engine
+                .inner
+                .append(TaskEvent::TurnStarted { turn_id })
+                .unwrap();
+            let args = serde_json::json!({
+                "key": source_detail.key,
+                "offset": offset,
+                "limit": 2_048
+            });
+            engine
+                .inner
+                .append(TaskEvent::AssistantAction {
+                    turn_id,
+                    text: None,
+                    tool_calls: vec![crate::model::ToolCall::new(
+                        &call_id,
+                        DETAIL_GET_TOOL,
+                        args.clone(),
+                    )],
+                })
+                .unwrap();
+            let page = execute_detail_get_for_call(&engine.inner, "run", Some(&call_id), &args);
+            assert!(!page.is_error, "{}", String::from_utf8_lossy(&page.content));
+            let value: Value = serde_json::from_slice(&page.content).unwrap();
+            let applied = value["applied_bytes"].as_u64().unwrap();
+            assert!(applied > 0);
+            assert_eq!(value["detail_ref"]["key"], source_detail.key);
+            assert_eq!(value["offset"], offset);
+            assert_eq!(value["limit"], 2_048);
+            assert_eq!(value["next_offset"], offset + applied);
+            assert_eq!(value["partial"], !value["eof"].as_bool().unwrap());
+            if value["partial"] == true {
+                assert_eq!(value["budget_limited"], true);
+                saw_partial = true;
+            }
+            let detail = engine.inner.put_detail(page.kind, &page.content).unwrap();
+            engine
+                .inner
+                .append(TaskEvent::ToolResulted {
+                    turn_id,
+                    call_id,
+                    detail,
+                    is_error: false,
+                    partial: None,
+                })
+                .unwrap();
+            offset += applied;
+            turn_id += 1;
+            pages += 1;
+            assert!(pages < 10);
+        }
+        assert!(
+            pages > 1,
+            "the Desktop-sized view should require partial pages"
+        );
+        assert!(saw_partial);
+        assert_eq!(offset, 1_107);
+
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::AssistantAction {
+                turn_id,
+                text: None,
+                tool_calls: vec![crate::model::ToolCall::new(
+                    "call-save",
+                    "test__read",
+                    serde_json::json!({}),
+                )],
+            })
+            .unwrap();
+        let save_detail = engine
+            .inner
+            .put_detail(DetailKind::Generic, br#"{"saved":true}"#)
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::ToolResulted {
+                turn_id,
+                call_id: "call-save".into(),
+                detail: save_detail,
+                is_error: false,
+                partial: None,
+            })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted {
+                turn_id: turn_id + 1,
+            })
+            .unwrap();
+        let entries = engine.inner.replay().unwrap();
+        let messages = (1..=6)
+            .rev()
+            .find_map(|keep_turns| {
+                fitting_working_view(
+                    &engine.inner,
+                    &entries,
+                    &HashSet::new(),
+                    keep_turns,
+                    &tools,
+                    &options,
+                )
+                .unwrap()
+            })
+            .expect("the post-read save protocol should fit the default budget");
+        assert!(check_request_budget(&engine.inner, &messages, &tools, &options).is_ok());
+        assert!(messages
+            .iter()
+            .any(|message| message.tool_call_id.as_deref() == Some("call-save")));
     }
 }
