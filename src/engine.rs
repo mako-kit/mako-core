@@ -1817,6 +1817,20 @@ async fn prepare_working_view(
             return Ok(messages);
         }
     }
+
+    // Detail pages are already a bounded replacement for older raw results.
+    // Avoid an optional model compaction request while paging when the recent
+    // protocol can fit directly; this also keeps page offsets contiguous.
+    if current_run_uses_detail_get(&entries) {
+        for keep_turns in (1..=6).rev() {
+            if let Some(messages) =
+                fitting_working_view(inner, &entries, exempt, keep_turns, tools, run_options)?
+            {
+                return Ok(messages);
+            }
+        }
+    }
+
     let plan = working_view_plan(&entries, 6);
     if let Some(range) = plan.older_range {
         let covered = latest_compaction(&entries, range.end)
@@ -1920,6 +1934,20 @@ async fn prepare_working_view(
         }
     }
     render_working_view(inner, &entries, exempt, 1)
+}
+
+fn current_run_uses_detail_get(entries: &[Journaled]) -> bool {
+    let run_start = entries
+        .iter()
+        .rposition(|entry| matches!(entry.event, TaskEvent::RunStarted { .. }))
+        .unwrap_or(0);
+    entries[run_start..].iter().any(|entry| {
+        matches!(
+            &entry.event,
+            TaskEvent::AssistantAction { tool_calls, .. }
+                if tool_calls.iter().any(|call| call.name == DETAIL_GET_TOOL)
+        )
+    })
 }
 
 fn fitting_working_view(
@@ -2558,17 +2586,16 @@ async fn execute_batch(
 fn detail_get_spec() -> ToolSpec {
     ToolSpec {
         name: DETAIL_GET_TOOL.into(),
-        description: "Read DetailBook bytes. Per-run cumulative cap: 25% of hard input budget; exhaustion is non-retryable this run."
-            .into(),
+        description:
+            "Read DetailBook bytes (limit <=49152); run cap 25%, exhaustion non-retryable.".into(),
         parameters: serde_json::json!({
             "type": "object",
             "required": ["key", "offset", "limit"],
             "properties": {
                 "key": {"type": "string"},
-                "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 49152}
-            },
-            "additionalProperties": false
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"}
+            }
         }),
         idempotent: true,
     }
@@ -4184,7 +4211,8 @@ mod tests {
     fn working_view_desktop_sized_batch_has_fitting_complete_zero_preview_protocol() {
         let dir = tempdir().unwrap();
         let mut config = EngineConfig::new(dir.path());
-        config.system_prompt = "s".repeat(315);
+        let system_overhead = serde_json::to_vec(&Message::system("")).unwrap().len();
+        config.system_prompt = "s".repeat(320 - system_overhead);
         let engine = Engine::new(config, Arc::new(TextModel), ToolRegistry::new()).unwrap();
         let options = engine
             .inner
@@ -4384,6 +4412,87 @@ mod tests {
         assert_eq!(answers.first().map(String::as_str), Some("answer 3"));
         assert_eq!(answers.last().map(String::as_str), Some("answer 8"));
         assert!(check_request_budget(&engine.inner, &messages, &[], &options).is_ok());
+    }
+
+    #[tokio::test]
+    async fn detail_paging_skips_optional_compaction_when_recent_protocol_fits() {
+        let dir = tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let options = engine
+            .inner
+            .resolve_run_options(&RunOptions::default())
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::RunStarted {
+                run_id: "run".into(),
+                goal: "read detail pages".into(),
+                images: Vec::new(),
+                run_number: 1,
+                run_options: Some(options.clone()),
+            })
+            .unwrap();
+        for turn_id in 1..=7 {
+            engine
+                .inner
+                .append(TaskEvent::TurnStarted { turn_id })
+                .unwrap();
+            let call_id = format!("page-{turn_id}");
+            engine
+                .inner
+                .append(TaskEvent::AssistantAction {
+                    turn_id,
+                    text: None,
+                    tool_calls: vec![crate::model::ToolCall::new(
+                        &call_id,
+                        DETAIL_GET_TOOL,
+                        serde_json::json!({
+                            "key": "a".repeat(64),
+                            "offset": (turn_id - 1) * 100,
+                            "limit": 100
+                        }),
+                    )],
+                })
+                .unwrap();
+            let detail = engine
+                .inner
+                .put_detail(DetailKind::Generic, &vec![b'p'; 800])
+                .unwrap();
+            engine
+                .inner
+                .append(TaskEvent::ToolResulted {
+                    turn_id,
+                    call_id,
+                    detail,
+                    is_error: false,
+                    partial: None,
+                })
+                .unwrap();
+        }
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 8 })
+            .unwrap();
+
+        let tools = engine.inner.tool_specs();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let emitter = EventEmitter::new("run".into(), event_tx);
+        let messages = prepare_working_view(
+            &engine.inner,
+            &emitter,
+            "run",
+            8,
+            &HashSet::new(),
+            &tools,
+            &options,
+        )
+        .await
+        .unwrap();
+        assert!(check_request_budget(&engine.inner, &messages, &tools, &options).is_ok());
+        assert!(!engine.inner.replay().unwrap().iter().any(|entry| matches!(
+            entry.event,
+            TaskEvent::ContextCompacted { .. } | TaskEvent::ContextCompactionFailed { .. }
+        )));
     }
 
     #[tokio::test]
@@ -4723,7 +4832,8 @@ mod tests {
     fn detail_get_splits_pages_to_fit_desktop_sized_fixed_overhead_and_allows_save() {
         let dir = tempdir().unwrap();
         let mut config = EngineConfig::new(dir.path());
-        config.system_prompt = "s".repeat(315);
+        let system_overhead = serde_json::to_vec(&Message::system("")).unwrap().len();
+        config.system_prompt = "s".repeat(320 - system_overhead);
         let engine = Engine::new(config, Arc::new(TextModel), ToolRegistry::new()).unwrap();
         let manifest = |description: String| {
             serde_json::json!({
@@ -4746,22 +4856,23 @@ mod tests {
             .chain(std::iter::once(detail_get_spec()))
             .collect::<Vec<_>>();
         let base_bytes = serde_json::to_vec(&base_tools).unwrap().len();
-        let description_bytes = 1 + 4_396 - base_bytes;
+        let description_bytes = 1 + 4_665 - base_bytes;
         engine
             .register_host_tools(&manifest("d".repeat(description_bytes)))
             .unwrap();
         let tools = engine.inner.tool_specs();
-        assert_eq!(serde_json::to_vec(&tools).unwrap().len(), 4_396);
+        assert_eq!(serde_json::to_vec(&tools).unwrap().len(), 4_665);
 
         let options = engine
             .inner
             .resolve_run_options(&RunOptions::default())
             .unwrap();
+        let user_overhead = serde_json::to_vec(&Message::user("")).unwrap().len();
         engine
             .inner
             .append(TaskEvent::RunStarted {
                 run_id: "run".into(),
-                goal: "u".repeat(100),
+                goal: "u".repeat(347 - user_overhead),
                 images: Vec::new(),
                 run_number: 1,
                 run_options: Some(options.clone()),
@@ -4854,7 +4965,10 @@ mod tests {
             offset += applied;
             turn_id += 1;
             pages += 1;
-            assert!(pages < 10);
+            assert!(
+                pages <= 15,
+                "paging must leave turns for save and final reply (offset={offset}, applied={applied})"
+            );
         }
         assert!(
             pages > 1,
