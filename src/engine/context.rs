@@ -8,10 +8,22 @@ pub(super) struct ContextPreparation<'a> {
     inbox: &'a mut ControlInbox,
     started: tokio::time::Instant,
     allowance: Duration,
-    summary_failure: Option<String>,
+    pub(super) summary_failure: Option<String>,
 }
 
 impl<'a> ContextPreparation<'a> {
+    pub(super) fn restrict_to(
+        &mut self,
+        started: tokio::time::Instant,
+        failure: Option<String>,
+        remaining: Duration,
+    ) {
+        self.started = started;
+        self.allowance = self
+            .allowance
+            .min(started.elapsed().saturating_add(remaining));
+        self.summary_failure = failure;
+    }
     pub(super) fn new(
         run_id: &'a str,
         turn_id: u32,
@@ -320,7 +332,7 @@ async fn summary_request(
         // transport message or credential echoed by the provider.
         ChatOutcome::Failed(err) => {
             let category = match &err {
-                ModelError::Http { .. } => "http_failure",
+                ModelError::Http { .. } | ModelError::RateLimited { .. } => "http_failure",
                 ModelError::Timeout => "provider_timeout",
                 ModelError::Protocol(_) => "protocol_failure",
                 ModelError::Request(_) => "transport_failure",

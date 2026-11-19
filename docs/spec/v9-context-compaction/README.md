@@ -27,12 +27,14 @@ BM25、向量检索、通用 memory service、跨任务知识库和应用 UI 均
 
 ### 2.1 兼容规则
 
-- v9 writer 将 envelope schema bump 到 3；reader 接受 schema 1/2/3、已知 event 的缺省字段和未知 JSON 字段；未知 `type` 必须拒绝，不能静默跳过事实。
+- v9 初始 writer 将 envelope schema bump 到 3；当前 Auto writer 使用 schema 6，reader 接受 schema 1..=6、已知 event 的缺省字段和未知 JSON 字段；未知 `type` 必须拒绝，不能静默跳过事实。
 - writer 只写当前事件形态；新增字段必须有旧日志缺省语义。`ResolvedRunOptions.context_profile` 缺失时使用明确标记的 compatibility profile。
 - `RequestSnapshot` 只用于审计和确定性重建，不从快照恢复授权；恢复时工具仍以当前 registry/policy 为准。
 - import 在取得 taskdir lease 并确认目标为空后先 fsync `.mako-import-incomplete`，成功发布全部 blob/journal 后删除并同步目录。marker 存在时普通 open/resume fail closed；不把合法前缀当成完整导入。
 
 ## 3. 每个 run 的上下文预算
+
+Auto 路由契约见 `../host-tools/README.md` 的 Auto 节。策略及候选 profile 冻结于 run，实际模型可在请求边界变化；每个候选各自重建 working view、计量并留下 RequestSnapshot，摘要 deadline 在同一逻辑推进的所有候选间共享。候选切换不进入工具执行／goal 提交入口。固定模式维持原冻结语义。schema 6 保存 model_route 事实与恢复所需冷却，不把路由观察事件作为待执行工具。
 
 ### 3.1 Profile 与估算器
 

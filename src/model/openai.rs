@@ -26,6 +26,7 @@ pub struct OpenAiClient {
     usage_reporting: UsageReporting,
     default_context_profile: ModelContextProfile,
     model_context_profiles: HashMap<String, ModelContextProfile>,
+    default_routing: Option<super::ModelRouting>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -59,6 +60,52 @@ impl fmt::Debug for OpenAiClient {
 }
 
 impl OpenAiClient {
+    pub fn with_routing(mut self, routing: Option<super::ModelRouting>) -> Self {
+        self.default_routing = routing;
+        self
+    }
+
+    fn freeze_routing(
+        &self,
+        routing: &super::ModelRouting,
+        effort: ReasoningEffort,
+    ) -> Result<ResolvedRunOptions, ModelError> {
+        routing.validate()?;
+        let mut routing = routing.clone();
+        for candidate in &mut routing.candidates {
+            let profile = candidate.context_profile.get_or_insert_with(|| {
+                self.model_context_profiles
+                    .get(&candidate.model)
+                    .unwrap_or(&self.default_context_profile)
+                    .clone()
+            });
+            profile.validate()?;
+        }
+        let candidate = routing
+            .eligible(false, false, effort)
+            .first()
+            .copied()
+            .ok_or_else(|| {
+                ModelError::UnsupportedParameter(
+                    "routing has no candidate declaring required capabilities".into(),
+                )
+            })?;
+        let mut resolved = self.resolve_run_options(&RunOptions {
+            model: Some(candidate.model.clone()),
+            reasoning_effort: None,
+            routing: None,
+        })?;
+        resolved.requested_reasoning_effort = effort;
+        resolved.reasoning_request = match effort {
+            ReasoningEffort::Auto => ReasoningRequest::Omitted,
+            ReasoningEffort::Low => ReasoningRequest::Low,
+            ReasoningEffort::Medium => ReasoningRequest::Medium,
+            ReasoningEffort::High => ReasoningRequest::High,
+        };
+        resolved.context_profile = candidate.context_profile.clone().unwrap();
+        resolved.routing = Some(routing);
+        Ok(resolved)
+    }
     pub fn new(
         base_url: impl Into<String>,
         api_key: impl Into<String>,
@@ -75,6 +122,7 @@ impl OpenAiClient {
             usage_reporting: UsageReporting::Passive,
             default_context_profile: ModelContextProfile::default(),
             model_context_profiles: HashMap::new(),
+            default_routing: None,
         }
     }
 
@@ -125,9 +173,18 @@ impl OpenAiClient {
         }
     }
 
+    #[cfg(test)]
     fn message_json(&self, message: &Message) -> Result<Value, ModelError> {
+        self.message_json_with_images(message, self.image_support)
+    }
+
+    fn message_json_with_images(
+        &self,
+        message: &Message,
+        image_support: bool,
+    ) -> Result<Value, ModelError> {
         if message.contains_images() {
-            if !self.image_support {
+            if !image_support {
                 return Err(ModelError::UnsupportedImages);
             }
             if message.role != "user" {
@@ -173,9 +230,22 @@ impl OpenAiClient {
         stream: bool,
         options: &ResolvedRunOptions,
     ) -> Result<Value, ModelError> {
+        super::validate_model_name(options.model.as_deref().unwrap_or(&self.model))?;
+        let image_support = options
+            .routing
+            .as_ref()
+            .map(|routing| {
+                routing.candidates.iter().any(|candidate| {
+                    Some(&candidate.model) == options.model.as_ref()
+                        && candidate
+                            .capabilities
+                            .contains(&super::ModelCapability::Image)
+                })
+            })
+            .unwrap_or(self.image_support);
         let messages = messages
             .iter()
-            .map(|message| self.message_json(message))
+            .map(|message| self.message_json_with_images(message, image_support))
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut body = Map::new();
@@ -261,6 +331,56 @@ fn content_json(blocks: &[ContentBlock]) -> Result<Value, ModelError> {
         }
     }
     Ok(Value::Array(parts))
+}
+
+// Retry-After delta seconds or IMF-fixdate. Unknown header formats stop
+// routing as well; they never authorize an immediate retry.
+fn retry_after_ms(value: Option<&str>) -> u64 {
+    let Some(value) = value else {
+        return 60_000;
+    };
+    if let Ok(seconds) = value.trim().parse::<u64>() {
+        return seconds.saturating_mul(1000);
+    }
+    let parse_date = || -> Option<u64> {
+        let parts: Vec<_> = value.split_whitespace().collect();
+        if parts.len() != 6 || parts[5] != "GMT" {
+            return None;
+        }
+        let day: i64 = parts[1].parse().ok()?;
+        let month = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ]
+        .iter()
+        .position(|month| *month == parts[2])? as i64
+            + 1;
+        let year: i64 = parts[3].parse().ok()?;
+        if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
+            return None;
+        }
+        let clock: Vec<u64> = parts[4]
+            .split(':')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        if clock.len() != 3 || clock[0] > 23 || clock[1] > 59 || clock[2] > 59 {
+            return None;
+        }
+        let y = year - i64::from(month <= 2);
+        let era = y / 400;
+        let yoe = y - era * 400;
+        let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+        let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+        let target =
+            (u64::try_from(days).ok()? * 86400 + clock[0] * 3600 + clock[1] * 60 + clock[2]) * 1000;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        Some(target.saturating_sub(now))
+    };
+    parse_date().unwrap_or(60_000)
 }
 
 /// Normalize the response forms that Chat Completions gateways commonly use
@@ -418,6 +538,16 @@ async fn chat_with_usage_impl(
         }
     })?;
     let status = response.status();
+    if status.as_u16() == 429 {
+        return Err(ModelError::RateLimited {
+            retry_after_ms: retry_after_ms(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok()),
+            ),
+        });
+    }
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
         return Err(ModelError::Http {
@@ -490,6 +620,16 @@ async fn chat_stream_with_usage_impl(
         }
     })?;
     let status = response.status();
+    if status.as_u16() == 429 {
+        return Err(ModelError::RateLimited {
+            retry_after_ms: retry_after_ms(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok()),
+            ),
+        });
+    }
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
         let body = client.redact(body);
@@ -548,7 +688,25 @@ impl ModelClient for OpenAiClient {
     }
 
     fn resolve_run_options(&self, options: &RunOptions) -> Result<ResolvedRunOptions, ModelError> {
+        if options.model.is_some() && options.routing.is_some() {
+            return Err(ModelError::UnsupportedParameter(
+                "model and routing are mutually exclusive".into(),
+            ));
+        }
+        if let Some(routing) = options.routing.as_ref().or_else(|| {
+            options
+                .model
+                .is_none()
+                .then_some(self.default_routing.as_ref())
+                .flatten()
+        }) {
+            return self.freeze_routing(
+                routing,
+                options.reasoning_effort.unwrap_or(ReasoningEffort::Auto),
+            );
+        }
         let model = options.model.as_deref().unwrap_or(&self.model);
+        super::validate_model_name(model)?;
         if model.trim().is_empty() {
             return Err(ModelError::UnsupportedParameter(
                 "model must not be empty or whitespace-only".into(),
@@ -580,6 +738,7 @@ impl ModelClient for OpenAiClient {
             }
         };
         Ok(ResolvedRunOptions {
+            routing: None,
             model: Some(model.to_owned()),
             requested_reasoning_effort: requested,
             reasoning_request,
@@ -589,6 +748,45 @@ impl ModelClient for OpenAiClient {
                 .unwrap_or(&self.default_context_profile)
                 .clone(),
         })
+    }
+
+    fn validate_resolved_run_options(
+        &self,
+        options: &ResolvedRunOptions,
+    ) -> Result<(), ModelError> {
+        options.context_profile.validate()?;
+        if let Some(routing) = &options.routing {
+            routing.validate()?;
+            if routing
+                .candidates
+                .iter()
+                .any(|candidate| candidate.context_profile.is_none())
+            {
+                return Err(ModelError::UnsupportedParameter(
+                    "persisted routing must have frozen profiles".into(),
+                ));
+            }
+            let frozen = self.freeze_routing(routing, options.requested_reasoning_effort)?;
+            if frozen != *options {
+                return Err(ModelError::UnsupportedParameter(
+                    "persisted routing settings are inconsistent".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let resolved = self.resolve_run_options(&RunOptions {
+            model: options.model.clone(),
+            reasoning_effort: Some(options.requested_reasoning_effort),
+            routing: None,
+        })?;
+        if resolved.model != options.model
+            || resolved.reasoning_request != options.reasoning_request
+        {
+            return Err(ModelError::UnsupportedParameter(
+                "persisted run settings are incompatible".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn chat_with_options(
@@ -650,6 +848,11 @@ impl ModelClient for OpenAiClient {
 
     fn supports_images(&self) -> bool {
         self.image_support
+            || self.default_routing.as_ref().is_some_and(|routing| {
+                !routing
+                    .eligible(false, true, ReasoningEffort::Auto)
+                    .is_empty()
+            })
     }
 }
 
@@ -926,6 +1129,16 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    #[test]
+    fn retry_after_honors_seconds_and_http_date_without_persisting_headers() {
+        assert_eq!(retry_after_ms(None), 60_000);
+        assert_eq!(retry_after_ms(Some("120")), 120_000);
+        assert_eq!(retry_after_ms(Some("0")), 0);
+        assert_eq!(retry_after_ms(Some("Thu, 01 Jan 1970 00:00:00 GMT")), 0);
+        assert!(retry_after_ms(Some("Thu, 01 Jan 2099 00:00:00 GMT")) > 60_000);
+        assert_eq!(retry_after_ms(Some("unrecognized")), 60_000);
+    }
+
     #[derive(Default)]
     struct CollectSink {
         text: String,
@@ -1051,6 +1264,7 @@ mod tests {
         let explicit = client
             .resolve_run_options(&RunOptions {
                 model: Some("run-model".into()),
+                routing: None,
                 reasoning_effort: Some(ReasoningEffort::High),
             })
             .unwrap();
@@ -1093,6 +1307,7 @@ mod tests {
             let err = client
                 .resolve_run_options(&RunOptions {
                     model: None,
+                    routing: None,
                     reasoning_effort: Some(ReasoningEffort::Low),
                 })
                 .unwrap_err();
@@ -1112,6 +1327,7 @@ mod tests {
         let options = client
             .resolve_run_options(&RunOptions {
                 model: None,
+                routing: None,
                 reasoning_effort: Some(ReasoningEffort::Medium),
             })
             .unwrap();

@@ -201,8 +201,9 @@ poll: 1 POLL_OK / 2 POLL_EMPTY / 3 POLL_CLOSED / 4 POLL_BUFFER_TOO_SMALL
 | `endpoint_unreachable` | true | DNS/连接/TLS 失败；HTTP 502/503（保留 http_status） |
 | `timeout` | true | model/tool/后台 run 超时；HTTP 408/504（保留 http_status） |
 | `missing_key` | false | 未配置 api key |
-| `auth_failed` | false | HTTP 401/403 |
+| `auth_failed` | false | HTTP 401、普通／未知 403（窄模型范围例外见 model_unavailable） |
 | `model_not_found` | false | 指向模型的 404 |
+| `model_unavailable` | false | HTTP 403 且结构化 error.message 精确为 `This model is not available in your region.`、error.code 为数字 403；Auto 可换其他模型，手动不重试 |
 | `unsupported_param` | false | 400 + unsupported/unknown parameter |
 | `context_length_exceeded` | false | 上下文超限 |
 | `cancelled` | false | 用户取消 |

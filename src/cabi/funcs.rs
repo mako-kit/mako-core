@@ -26,6 +26,8 @@ const DEFAULT_MODEL: &str = "gpt-4o-mini";
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CabiConfig {
+    #[serde(default)]
+    routing: Option<crate::ModelRouting>,
     taskdir: String,
     #[serde(default)]
     workspace_root: Option<String>,
@@ -127,6 +129,13 @@ pub(super) fn parse_config(raw: &str) -> CabiResult<CabiConfig> {
     }
     if config.model.trim().is_empty() {
         return Err(CabiError::invalid("config.model must not be empty"));
+    }
+    crate::model::validate_model_name(&config.model)
+        .map_err(|err| CabiError::invalid(err.to_string()))?;
+    if let Some(routing) = &config.routing {
+        routing
+            .validate()
+            .map_err(|err| CabiError::invalid(err.to_string()))?;
     }
     let default_profile = config.context_profile.clone().unwrap_or_default();
     default_profile
@@ -353,6 +362,7 @@ fn build_parts(
         }
     };
     let client = OpenAiClient::new(config.base_url.clone(), api_key, config.model.clone())
+        .with_routing(config.routing.clone())
         .with_image_support(config.image_support)
         .with_reasoning_effort_support(reasoning_effort_support)
         .with_usage_reporting(usage_reporting)
@@ -630,9 +640,15 @@ fn input_run(
     // SAFETY: the caller promises the engine pointer is valid and thread-affine.
     let engine = unsafe { &*engine };
     let images = decode_images(images_bytes)?;
-    if !images.is_empty() && !engine.image_support {
+    if !images.is_empty()
+        && !engine.image_support
+        && !engine
+            .engine
+            .allows_routed_images(&options)
+            .map_err(CabiError::from_engine)?
+    {
         return Err(CabiError::invalid(
-            "image input requires config.image_support=true",
+            "image input requires config.image_support=true or an Auto candidate declaring image support",
         ));
     }
     let input = TaskInput { goal, images };

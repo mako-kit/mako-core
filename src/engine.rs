@@ -45,6 +45,7 @@ use crate::tools::{
 
 mod context;
 use context::*;
+mod routing;
 
 /// Maximum amount of a tool result placed in the model view. The full result
 /// remains in the DetailBook (D3).
@@ -215,6 +216,7 @@ impl InputQueue {
 }
 
 struct EngineInner {
+    routing_scope_id: String,
     config: EngineConfig,
     model: Arc<dyn ModelClient>,
     policy: Arc<dyn ToolPolicy>,
@@ -488,6 +490,7 @@ impl Engine {
         let taskdir_lease = taskline.lease();
         Self {
             inner: Arc::new(EngineInner {
+                routing_scope_id: Uuid::new_v4().to_string(),
                 config,
                 model,
                 policy,
@@ -511,6 +514,19 @@ impl Engine {
 
     pub fn config(&self) -> &EngineConfig {
         &self.inner.config
+    }
+
+    pub(crate) fn allows_routed_images(&self, requested: &RunOptions) -> Result<bool, EngineError> {
+        let options = self.inner.resolve_run_options(requested)?;
+        Ok(options.routing.as_ref().is_some_and(|routing| {
+            !routing
+                .eligible(
+                    !self.inner.tool_specs().is_empty(),
+                    true,
+                    options.requested_reasoning_effort,
+                )
+                .is_empty()
+        }))
     }
 
     pub fn taskdir(&self) -> &Path {
@@ -991,6 +1007,9 @@ impl ControlInbox {
         if self.take_cancelled() {
             return ChatOutcome::Cancelled;
         }
+        if call.timeout.is_zero() {
+            return ChatOutcome::Timeout;
+        }
 
         let future = call
             .model
@@ -1029,6 +1048,9 @@ impl ControlInbox {
     ) -> ChatOutcome {
         if self.take_cancelled() {
             return ChatOutcome::Cancelled;
+        }
+        if call.timeout.is_zero() {
+            return ChatOutcome::Timeout;
         }
 
         let future = call.model.chat_stream_with_usage(
@@ -1545,6 +1567,7 @@ async fn run_loop(
     }
     if resume {
         emit_restored_usage(inner, emitter, &current_run_id)?;
+        routing::emit_restored_routes(&entries, emitter, &current_run_id);
     }
 
     let exempt = if resume {
@@ -1662,53 +1685,64 @@ async fn run_loop(
             messages.push(Message::user(steer));
         }
 
-        let tool_specs = inner.tool_specs();
-        let mut preparation =
-            ContextPreparation::new(&current_run_id, turn_id, inbox, inner.config.model_timeout);
-        messages = prepare_working_view(
-            inner,
-            emitter,
-            &mut preparation,
-            &exempt,
-            &tool_specs,
-            run_options,
-        )
-        .await?;
-        inner.ensure_healthy()?;
-        if inbox.take_cancelled() {
-            return Ok(LoopOutcome::Cancelled { reason: None });
-        }
-        if let Err(mut failure) = check_request_budget(inner, &messages, &tool_specs, run_options) {
-            failure.message.push_str("; mandatory request cannot fit after history compaction: check the configured context profile, system prompt, tool definitions and current input");
-            return Ok(LoopOutcome::Failed(failure));
-        }
-        let source_upto_seq = lock(&inner.taskline).next_seq().saturating_sub(1);
-        let request_id = Uuid::new_v4().to_string();
-        inner.append(TaskEvent::RequestSnapshot {
-            run_id: current_run_id.clone(),
-            turn_id,
-            request_id: request_id.clone(),
-            source_upto_seq,
-            request_sha256: request_sha256(&messages, &tool_specs, run_options),
-            messages: snapshot_messages(&messages),
-            tools: tool_specs.clone(),
-            run_options: run_options.clone(),
-        })?;
-        let reply = match advance(
-            inner,
-            inbox,
-            emitter,
-            AdvanceRequest {
-                run_id: &current_run_id,
+        let outcome = if run_options.routing.is_some() {
+            routing::advance_routed(
+                inner,
+                inbox,
+                emitter,
+                routing::RouteRequest {
+                    run_id: &current_run_id,
+                    turn_id,
+                    exempt: &exempt,
+                    options: run_options,
+                },
+            )
+            .await?
+        } else {
+            let tool_specs = inner.tool_specs();
+            let mut preparation = ContextPreparation::new(
+                &current_run_id,
                 turn_id,
-                request_id: &request_id,
-                messages: &messages,
-                tool_specs: &tool_specs,
+                inbox,
+                inner.config.model_timeout,
+            );
+            messages = prepare_working_view(
+                inner,
+                emitter,
+                &mut preparation,
+                &exempt,
+                &tool_specs,
                 run_options,
-            },
-        )
-        .await?
-        {
+            )
+            .await?;
+            inner.ensure_healthy()?;
+            if inbox.take_cancelled() {
+                return Ok(LoopOutcome::Cancelled { reason: None });
+            }
+            if let Err(mut failure) =
+                check_request_budget(inner, &messages, &tool_specs, run_options)
+            {
+                failure.message.push_str("; mandatory request cannot fit after history compaction: check the configured context profile, system prompt, tool definitions and current input");
+                return Ok(LoopOutcome::Failed(failure));
+            }
+            let request_id = Uuid::new_v4().to_string();
+            snapshot_and_advance(
+                inner,
+                inbox,
+                emitter,
+                AdvanceRequest {
+                    run_id: &current_run_id,
+                    turn_id,
+                    request_id: &request_id,
+                    messages: &messages,
+                    tool_specs: &tool_specs,
+                    run_options,
+                    timeout: None,
+                },
+            )
+            .await?
+        };
+        let reply = match outcome {
             ChatOutcome::Reply(reply) => reply,
             ChatOutcome::Cancelled => {
                 return Ok(LoopOutcome::Cancelled { reason: None });
@@ -1813,12 +1847,37 @@ fn request_sha256(
 /// Cancellation and timeout are returned as-is (no fallback): cancel is the
 /// host's intent, and a timed-out stream would only time out again.
 struct AdvanceRequest<'a> {
+    timeout: Option<Duration>,
     run_id: &'a str,
     turn_id: u32,
     request_id: &'a str,
     messages: &'a [Message],
     tool_specs: &'a [ToolSpec],
     run_options: &'a ResolvedRunOptions,
+}
+
+async fn snapshot_and_advance(
+    inner: &EngineInner,
+    inbox: &mut ControlInbox,
+    emitter: &mut EventEmitter,
+    mut request: AdvanceRequest<'_>,
+) -> Result<ChatOutcome, EngineError> {
+    let started = tokio::time::Instant::now();
+    let source_upto_seq = lock(&inner.taskline).next_seq().saturating_sub(1);
+    inner.append(TaskEvent::RequestSnapshot {
+        run_id: request.run_id.into(),
+        turn_id: request.turn_id,
+        request_id: request.request_id.into(),
+        source_upto_seq,
+        request_sha256: request_sha256(request.messages, request.tool_specs, request.run_options),
+        messages: snapshot_messages(request.messages),
+        tools: request.tool_specs.to_vec(),
+        run_options: request.run_options.clone(),
+    })?;
+    request.timeout = request
+        .timeout
+        .map(|timeout| timeout.saturating_sub(started.elapsed()));
+    advance(inner, inbox, emitter, request).await
 }
 
 async fn advance(
@@ -1831,6 +1890,14 @@ async fn advance(
         return Ok(ChatOutcome::Cancelled);
     }
     let mut next_attempt_index = 1;
+    let deadline = request
+        .timeout
+        .map(|timeout| tokio::time::Instant::now() + timeout);
+    let remaining = || {
+        deadline
+            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .unwrap_or(inner.config.model_timeout)
+    };
     if inner.model.supports_streaming() {
         let emitted_any;
         let stream_outcome = {
@@ -1855,7 +1922,7 @@ async fn advance(
                         messages: request.messages,
                         tools: request.tool_specs,
                         options: request.run_options,
-                        timeout: inner.config.model_timeout,
+                        timeout: remaining(),
                     },
                     &mut sink,
                     &mut recorder,
@@ -1868,8 +1935,16 @@ async fn advance(
         match stream_outcome {
             ChatOutcome::Reply(reply) => return Ok(ChatOutcome::Reply(reply)),
             ChatOutcome::Cancelled => return Ok(ChatOutcome::Cancelled),
-            ChatOutcome::Timeout => return Ok(ChatOutcome::Timeout),
+            ChatOutcome::Timeout => {
+                if emitted_any && request.run_options.routing.is_some() {
+                    emitter.emit(Event::StreamReset);
+                }
+                return Ok(ChatOutcome::Timeout);
+            }
             ChatOutcome::Failed(err) if !err.allows_stream_fallback() => {
+                if emitted_any && request.run_options.routing.is_some() {
+                    emitter.emit(Event::StreamReset);
+                }
                 return Ok(ChatOutcome::Failed(err));
             }
             ChatOutcome::Failed(_) => {
@@ -1904,7 +1979,7 @@ async fn advance(
                 messages: request.messages,
                 tools: request.tool_specs,
                 options: request.run_options,
-                timeout: inner.config.model_timeout,
+                timeout: remaining(),
             },
             &mut recorder,
         )
@@ -2698,6 +2773,7 @@ fn hydrate_with_detail_preview(
             | TaskEvent::EscapeHatchUsed { .. }
             | TaskEvent::RequestSnapshot { .. }
             | TaskEvent::ModelUsageSnapshot { .. }
+            | TaskEvent::ModelRoute { .. }
             | TaskEvent::ContextCompacted { .. }
             | TaskEvent::ContextCompactionFailed { .. }
             | TaskEvent::ToolExecutionStarted { .. }
@@ -2872,6 +2948,7 @@ fn latest_batch(entries: &[Journaled]) -> Option<Batch> {
             | TaskEvent::EscapeHatchUsed { .. }
             | TaskEvent::RequestSnapshot { .. }
             | TaskEvent::ModelUsageSnapshot { .. }
+            | TaskEvent::ModelRoute { .. }
             | TaskEvent::ContextCompacted { .. }
             | TaskEvent::ContextCompactionFailed { .. }
             | TaskEvent::ToolExecutionStarted { .. } => {}
@@ -2988,6 +3065,7 @@ fn open_turn_id(entries: &[Journaled]) -> Option<u32> {
             TaskEvent::TurnStarted { turn_id } => return Some(*turn_id),
             TaskEvent::RequestSnapshot { .. }
             | TaskEvent::ModelUsageSnapshot { .. }
+            | TaskEvent::ModelRoute { .. }
             | TaskEvent::ContextCompacted { .. }
             | TaskEvent::ContextCompactionFailed { .. }
             | TaskEvent::Steered { .. } => continue,

@@ -18,9 +18,40 @@ pub struct EventEnvelope {
     pub event: Event,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRouteStage {
+    Selected,
+    Cooldown,
+    Failed,
+    Succeeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRouteRecord {
+    pub scope_id: String,
+    pub logical_request_id: String,
+    pub run_id: String,
+    pub turn_id: u32,
+    pub request_id: String,
+    pub model: String,
+    pub stage: ModelRouteStage,
+    pub attempt_id: Option<String>,
+    pub reason: Option<ErrorReason>,
+    pub http_status: Option<u16>,
+    pub cooldown_until_ms: u64,
+    pub deadline_ms: u64,
+    pub summary_deadline_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    ModelRoute {
+        #[serde(flatten)]
+        route: ModelRouteRecord,
+        restored: bool,
+    },
     Text {
         text: String,
     },
@@ -100,6 +131,7 @@ pub enum ErrorReason {
     RateLimited,
     EndpointUnreachable,
     ModelNotFound,
+    ModelUnavailable,
     UnsupportedParam,
     ContextLengthExceeded,
     ContextBudgetExceeded,
@@ -215,6 +247,7 @@ mod tests {
             (ErrorReason::RateLimited, "rate_limited"),
             (ErrorReason::EndpointUnreachable, "endpoint_unreachable"),
             (ErrorReason::ModelNotFound, "model_not_found"),
+            (ErrorReason::ModelUnavailable, "model_unavailable"),
             (ErrorReason::UnsupportedParam, "unsupported_param"),
             (
                 ErrorReason::ContextLengthExceeded,

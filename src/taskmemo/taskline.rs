@@ -81,6 +81,10 @@ pub struct ModelUsageSnapshot {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TaskEvent {
+    ModelRoute {
+        #[serde(flatten)]
+        route: crate::event::ModelRouteRecord,
+    },
     RunStarted {
         run_id: String,
         goal: String,
@@ -253,6 +257,7 @@ impl TaskView {
                 | TaskEvent::EscapeHatchUsed { .. }
                 | TaskEvent::RequestSnapshot { .. }
                 | TaskEvent::ModelUsageSnapshot { .. }
+                | TaskEvent::ModelRoute { .. }
                 | TaskEvent::ContextCompacted { .. }
                 | TaskEvent::ContextCompactionFailed { .. }
                 | TaskEvent::ToolExecutionStarted { .. } => {}

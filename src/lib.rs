@@ -23,9 +23,9 @@ pub use engine::{
 pub use event::{Decision, ErrorReason, Event, EventEnvelope, RunStatus};
 pub use model::{
     openai::{OpenAiClient, ReasoningEffortSupport, UsageReporting},
-    Message, ModelClient, ModelContextProfile, ModelError, ModelReply, ModelUsage,
-    ModelUsageObserver, ReasoningEffort, ReasoningRequest, ResolvedRunOptions, RunOptions,
-    TokenEstimate,
+    Message, ModelCandidate, ModelCapability, ModelClient, ModelContextProfile, ModelError,
+    ModelReply, ModelRouting, ModelUsage, ModelUsageObserver, ReasoningEffort, ReasoningRequest,
+    ResolvedRunOptions, RoutingMode, RunOptions, TokenEstimate,
 };
 pub use taskmemo::conversation::{ConversationItem, ConversationPage, MAX_CONVERSATION_PAGE_ITEMS};
 pub use taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};

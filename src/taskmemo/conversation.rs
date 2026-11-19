@@ -203,6 +203,7 @@ fn project_entry(entry: &Journaled, state: &mut ProjectionState) -> Option<Conve
         | TaskEvent::EscapeHatchUsed { .. }
         | TaskEvent::RequestSnapshot { .. }
         | TaskEvent::ModelUsageSnapshot { .. }
+        | TaskEvent::ModelRoute { .. }
         | TaskEvent::ContextCompacted { .. }
         | TaskEvent::ContextCompactionFailed { .. }
         | TaskEvent::ToolExecutionStarted { .. } => None,

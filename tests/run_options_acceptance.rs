@@ -41,6 +41,7 @@ impl RecordingOptionsModel {
 fn resolve(options: &RunOptions) -> ResolvedRunOptions {
     let effort = options.reasoning_effort.unwrap_or(ReasoningEffort::Auto);
     ResolvedRunOptions {
+        routing: None,
         model: Some(
             options
                 .model
@@ -148,10 +149,12 @@ async fn adjacent_runs_freeze_options_across_stream_retry_and_images() {
     )
     .unwrap();
     let first = RunOptions {
+        routing: None,
         model: Some("model-a".into()),
         reasoning_effort: Some(ReasoningEffort::Low),
     };
     let second = RunOptions {
+        routing: None,
         model: Some("model-b".into()),
         reasoning_effort: Some(ReasoningEffort::High),
     };
@@ -213,6 +216,7 @@ async fn adjacent_runs_freeze_options_across_stream_retry_and_images() {
 async fn export_load_resume_uses_persisted_options_and_legacy_runs_use_defaults() {
     let source = tempdir().unwrap();
     let persisted = resolve(&RunOptions {
+        routing: None,
         model: Some("resume-model".into()),
         reasoning_effort: Some(ReasoningEffort::Medium),
     });
@@ -329,6 +333,7 @@ async fn queued_inputs_snapshot_resolved_options_at_enqueue_time() {
         .continue_task_with_options(
             "cannot switch active run".into(),
             RunOptions {
+                routing: None,
                 model: Some("other-model".into()),
                 reasoning_effort: Some(ReasoningEffort::Low),
             },
@@ -341,6 +346,7 @@ async fn queued_inputs_snapshot_resolved_options_at_enqueue_time() {
     assert!(matches!(active_error, EngineError::RunAlreadyActive(_)));
 
     let mut requested = RunOptions {
+        routing: None,
         model: Some("queued-model".into()),
         reasoning_effort: Some(ReasoningEffort::High),
     };
@@ -351,6 +357,7 @@ async fn queued_inputs_snapshot_resolved_options_at_enqueue_time() {
     assert_eq!(
         engine.queued()[0].run_options,
         resolve(&RunOptions {
+            routing: None,
             model: Some("queued-model".into()),
             reasoning_effort: Some(ReasoningEffort::High),
         })

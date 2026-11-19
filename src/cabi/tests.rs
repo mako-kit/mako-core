@@ -99,6 +99,7 @@ impl ModelClient for ScriptModel {
         options: &crate::RunOptions,
     ) -> Result<crate::ResolvedRunOptions, ModelError> {
         let mut resolved = crate::ResolvedRunOptions {
+            routing: None,
             model: None,
             requested_reasoning_effort: options
                 .reasoning_effort
@@ -1241,12 +1242,28 @@ fn local_http_server_with_responses(
     mpsc::Receiver<CapturedHttpRequest>,
     thread::JoinHandle<()>,
 ) {
+    local_http_server_with_schedule(
+        responses
+            .into_iter()
+            .map(|response| (Duration::ZERO, response))
+            .collect(),
+    )
+}
+
+fn local_http_server_with_schedule(
+    responses: Vec<(Duration, LocalHttpResponse)>,
+) -> (
+    String,
+    mpsc::Receiver<CapturedHttpRequest>,
+    thread::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let (sender, receiver) = mpsc::channel();
     let handle = thread::spawn(move || {
-        for response in responses {
+        let mut writers = Vec::new();
+        for (delay, response) in responses {
             let deadline = Instant::now() + Duration::from_secs(10);
             let (mut stream, _) = loop {
                 match listener.accept() {
@@ -1311,11 +1328,21 @@ fn local_http_server_with_responses(
                 response.body.len(),
                 response.body
             );
-            stream.write_all(response.as_bytes()).unwrap();
+            writers.push(thread::spawn(move || {
+                thread::sleep(delay);
+                // A timed-out or cancelled request may have closed already.
+                let _ = stream.write_all(response.as_bytes());
+            }));
+        }
+        for writer in writers {
+            writer.join().unwrap();
         }
     });
     (format!("http://{address}/v1"), receiver, handle)
 }
+
+#[path = "routing_tests.rs"]
+mod routing_tests;
 
 const TEST_HOST_MANIFEST: &[u8] = br#"{
   "schema_version": 1,

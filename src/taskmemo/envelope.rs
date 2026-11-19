@@ -22,8 +22,8 @@ use crate::taskmemo::taskline::{
 use crate::taskmemo::types::ImageSource;
 use crate::taskmemo::usage::{project_usage, UsageProjectionError};
 
-pub const SCHEMA_VERSION: u32 = 5;
-pub const SUPPORTED_SCHEMA_VERSIONS: &[u32] = &[1, 2, 3, 4, 5];
+pub const SCHEMA_VERSION: u32 = 6;
+pub const SUPPORTED_SCHEMA_VERSIONS: &[u32] = &[1, 2, 3, 4, 5, 6];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {

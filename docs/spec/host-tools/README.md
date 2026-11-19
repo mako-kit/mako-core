@@ -1,5 +1,54 @@
 # mako-core 宿主工具接缝
 
+## Auto 模型路由接入（2026-11-19）
+
+宿主负责 `/models` 获取和任务分类。Core 不发现模型、不识别 CAD/CAM、不按名字猜能力。引擎 config 可追加 `routing` 作为默认 Auto；既有 `*_input_with_options` 的 options JSON 也接受相同字段覆盖。显式 `model` 与同一 options 的 `routing` 互斥；显式 model 绕过引擎默认 Auto。不得把 `auto` 当 model；不带 routing 的旧调用保持固定模式。
+
+```json
+{
+  "routing": {
+    "mode": "auto",
+    "requires": ["chat", "tools"],
+    "candidates": [
+      {
+        "model": "host-confirmed-model-a",
+        "priority": 100,
+        "capabilities": ["chat", "tools", "image"],
+        "context_profile": {
+          "effective_context_tokens": 8192,
+          "reserved_output_tokens": 1024,
+          "estimator_id": "compat_bytes_v1",
+          "safety_margin_tokens": 256
+        }
+      },
+      {
+        "model": "host-confirmed-model-b",
+        "priority": 90,
+        "capabilities": ["chat", "tools", "image"]
+      }
+    ]
+  }
+}
+```
+
+能力仅允许 `chat/tools/image/reasoning_effort`；缺席表示未知／未声明，不能当已验证。显式 effort 另要求 reasoning_effort，实际消息有图片／工具时自动增加 image／tools 要求，附件和参数不删。priority 大者先，同优先级保持输入顺序。profile 缺省使用 adapter 配置的该模型 profile 或 compatibility guard，解析时补全并冻结，不声称精确窗口。RunStarted 冻结策略、候选、能力与 profile；实际 RequestSnapshot/model_usage 记录当前候选真实 model。
+
+每个逻辑推进最多选择 3 个不同模型，共用 model_timeout 总时限。同一 run 优先延续最近成功的实际候选，仍合格时不因旧候选冷却到期而抢回。剩余总时间按剩余可尝试候选数（最多 3）均分给当前候选，覆盖准备、stream 和同模型最多一次 nonstream fallback；可选摘要最多使用当前份额的 1/3，且所有候选共用 v9 的最多 10 秒余额。这样首候选无首响应也留有切换余量；所有等待可取消。
+
+仅在请求边界切换：503/502/504、模型 404、transport/timeout 可换下一个；401、普通／未知 403、参数／能力／普通 404 配置错误立即终止。唯一已确认的模型范围 403 例外：HTTP 403 且 JSON `error.message` 精确为 `This model is not available in your region.`、`error.code` 为数字 403，映射新 reason `model_unavailable`（retryable=false）；Auto 可以选其他合格模型，不重试该受限模型、不改变地区或访问权限。缺 code、不同 code、大小写／文本变化均不命中该例外。历史模型名不决定健康，只有实际成功请求建立当前 run 的延续偏好。
+
+429 立即停止本次推进，不换候选绕过等待；`Retry-After` 的秒数或 IMF-fixdate 被转换为等待下限，同一 engine 的整个 gateway 暂停至 `max(60 秒, Retry-After)` 到期。可切换的服务失败候选冷却 60 秒，本次推进不绕回；认证／配置错误不靠给单候选降温而让下一句绕到其他模型。冷却作用域是当前 engine 实例（固定 gateway/key），使用不含凭证的随机 scope_id；新建／load engine 不继承旧实例健康状态。历史事件保留供审计，恢复仍保留同一 run 成功模型偏好与逻辑请求已选模型／deadline。没有可用候选时明确列出已选择模型和能力／冷却原因。换模型前重新渲染、压缩与计量；工具执行入口不参与重试，完整成功回复落盘后才发布工具批次。部分文字失败先 StreamReset 再继续。
+
+图片：Auto 使用候选自身的 image 声明，允许全局 `image_support=false` 时选择支持 image 的候选并原样携带图片；手动 model 仍遵守全局 image_support。effort 同样按候选声明筛选，拒绝时不去参重试。
+
+`model_route.stage` 精确枚举为 `selected | cooldown | failed | succeeded`。selected 在任何该候选请求（含摘要）前落盘；cooldown 表示跳过、没有新 attempt；failed/succeeded 是候选结果，若已调用推进模型则 attempt_id 关联最后一个物理 attempt。切换表现为同一 logical_request_id 下 failed(A) → selected(B)。每候选 request_id 不同，同模型 stream/nonstream fallback 共用 request_id，model_usage.attempt_index 为 1/2、attempt_id 各自不同；最多 3 个候选不等于最多 3 个物理请求，摘要另有 purpose=compaction。首次 selected 保存总 deadline，resume 不重置同一逻辑请求的已选模型、总／摘要 deadline；崩溃前只 selected 而无结果的候选也不绕回。
+
+```json
+{"type":"model_route","scope_id":"engine-uuid","logical_request_id":"step-uuid","run_id":"run-uuid","turn_id":2,"request_id":"candidate-request-uuid","model":"host-confirmed-model-a","stage":"failed","attempt_id":"physical-attempt-uuid","reason":"endpoint_unreachable","http_status":503,"cooldown_until_ms":1795080060000,"deadline_ms":1795080120000,"summary_deadline_ms":1795080010000,"restored":false}
+```
+
+先落盘再发事件，resume 重放带 restored=true；export/load 保留记录，但旧 scope 的冷却不影响新 engine。TaskMemo envelope 升为 schema 6，reader 接受 1..=6；旧 reader 明确拒绝 6，旧 C consumer 忽略未知事件。C ABI 仍为 28 个符号，不增加 Key/BaseURL 的 run 级覆盖。Rust RunOptions/ResolvedRunOptions 新增可选 routing 字段，已有 struct literal 需补 routing:None；旧 JSON 缺省为 None，既有 trait 方法有默认实现。
+
 > 状态：宿主工具接缝已在 `d5f7ae3` 落地；第 9 节的“纯 core + 系统适配包”拆分已实现；第 10、11 节各追加两个入口，第 12 节追加 conversation projection，当前 C ABI 为 28 个符号。本文不承载 CAD/CAM、工程或设备业务。
 
 ## 1. 场景与范围
@@ -351,9 +400,9 @@ int32_t mako_continue_task_input_with_options(
 
 `options_json` 是 `{"model":"...","reasoning_effort":"auto|low|medium|high"}`，两个字段均可省略，未知字段、空白 model 或未知 effort 返回 `MAKO_ERR_INVALID_ARG` 并保持 `out_run=NULL`。options 不能改 `base_url`、provider 或 API key；跨 provider 必须创建合适的新 engine。模型目录、`GET /models` 与列表 UI 仍归宿主，不进入 core。
 
-### 11.2 冻结、持久化与模型抽象
+### 11.2 手动模式的冻结、持久化与模型抽象
 
-每次新 run 在占有 active-run 槽后原子解析并由 `ModelClient::resolve_run_options` 解析成 `ResolvedRunOptions`，随后先写入 `RunStarted.run_options` 再启动模型循环。记录包含实际 model、请求的 effort 以及实际 request 语义；`auto` 解析为 `reasoning_request=omitted`，表示请求体不发送该字段、由 provider 使用默认值，绝不声称知道 provider 内部实际推理计算。一个 run 的所有 turn、流式请求、流失败后的非流式 retry 都只引用这一份不可变值。活动 run 不接受切换；下一个 run 才能选另一组值。
+手动模式每次新 run 在占有 active-run 槽后原子解析并由 `ModelClient::resolve_run_options` 解析成 `ResolvedRunOptions`，随后先写入 `RunStarted.run_options` 再启动模型循环。记录包含实际 model、请求的 effort 以及实际 request 语义；reasoning_effort 的 `auto` 解析为 `reasoning_request=omitted`，表示请求体不发送该字段、由 provider 使用默认值，绝不声称知道 provider 内部实际推理计算。手动模式一个 run 的所有 turn、流式请求、流失败后的非流式 retry 都只引用这一份不可变值，活动 run 不接受切换，下一个 run 才能选另一组值。Auto 为本节的新例外：冻结策略与候选快照，允许实际模型/profile 在请求边界变化，具体以顶部 Auto 契约为准。
 
 export/load 保留该记录，resume 先让当前 adapter 重新验证记录的值，再原样使用，不能用当前默认覆盖。旧 journal 缺 `run_options` 时才明确回退到当前 engine/model client 的默认值。内存 queue 存放入队时已经解析的 options，后续 UI 状态或调用方对象变化不会改变它；旧 enqueue ABI 没有 options，继续快照 engine 默认值。
 

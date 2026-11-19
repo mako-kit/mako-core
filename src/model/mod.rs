@@ -1,6 +1,9 @@
 //! Model client contract and OpenAI-compatible implementation.
 
 pub mod openai;
+mod routing;
+pub(crate) use routing::validate_model_name;
+pub use routing::{ModelCandidate, ModelCapability, ModelRouting, RoutingMode};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -129,6 +132,8 @@ pub trait ModelUsageObserver: Send {
 #[serde(deny_unknown_fields)]
 pub struct RunOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<ModelRouting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -156,6 +161,8 @@ pub enum ReasoningRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedRunOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<ModelRouting>,
     /// `None` means the client has an opaque default model name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -227,6 +234,15 @@ impl ModelReply {
 
 #[derive(Debug, Error)]
 pub enum ModelError {
+    #[error("model returned HTTP 429; retry after {retry_after_ms} ms")]
+    RateLimited { retry_after_ms: u64 },
+    #[error("Auto routing stopped: {message}; attempted={attempted:?}")]
+    Routing {
+        reason: ErrorReason,
+        status: Option<u16>,
+        attempted: Vec<String>,
+        message: String,
+    },
     #[error("model api key is missing")]
     MissingKey,
 
@@ -261,6 +277,8 @@ pub enum ModelError {
 impl ModelError {
     pub fn reason(&self) -> ErrorReason {
         match self {
+            Self::Routing { reason, .. } => *reason,
+            Self::RateLimited { .. } => ErrorReason::RateLimited,
             Self::MissingKey => ErrorReason::MissingKey,
             Self::Timeout => ErrorReason::Timeout,
             Self::Http { status, body } => classify_http(*status, body),
@@ -281,6 +299,8 @@ impl ModelError {
 
     pub fn http_status(&self) -> Option<u16> {
         match self {
+            Self::Routing { status, .. } => *status,
+            Self::RateLimited { .. } => Some(429),
             Self::Http { status, .. } => Some(*status),
             _ => None,
         }
@@ -305,6 +325,19 @@ impl ModelError {
 }
 
 fn classify_http(status: u16, body: &str) -> ErrorReason {
+    // Narrow model-scoped denial confirmed by the host. Never infer an auth
+    // exception from substring matching or from an unknown 403 response.
+    if status == 403
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .is_some_and(|value| {
+                value.pointer("/error/message").and_then(|v| v.as_str())
+                    == Some("This model is not available in your region.")
+                    && value.pointer("/error/code").and_then(|v| v.as_u64()) == Some(403)
+            })
+    {
+        return ErrorReason::ModelUnavailable;
+    }
     let body = body.to_ascii_lowercase();
     match status {
         401 | 403 => ErrorReason::AuthFailed,
@@ -368,6 +401,11 @@ pub trait ModelClient: Send + Sync {
     /// to the journal. Existing clients accept only their opaque defaults;
     /// clients that support overrides must opt in explicitly.
     fn resolve_run_options(&self, options: &RunOptions) -> Result<ResolvedRunOptions, ModelError> {
+        if options.routing.is_some() {
+            return Err(ModelError::UnsupportedParameter(
+                "routing is not supported by this model client".into(),
+            ));
+        }
         if options.model.is_some() {
             return Err(ModelError::UnsupportedParameter(
                 "model override is not supported by this model client".into(),
@@ -380,6 +418,7 @@ pub trait ModelClient: Send + Sync {
             ));
         }
         Ok(ResolvedRunOptions {
+            routing: None,
             model: None,
             requested_reasoning_effort: effort,
             reasoning_request: ReasoningRequest::Omitted,
@@ -396,6 +435,7 @@ pub trait ModelClient: Send + Sync {
     ) -> Result<(), ModelError> {
         options.context_profile.validate()?;
         let resolved = self.resolve_run_options(&RunOptions {
+            routing: options.routing.clone(),
             model: options.model.clone(),
             reasoning_effort: Some(options.requested_reasoning_effort),
         })?;
@@ -654,6 +694,7 @@ mod tests {
             ErrorReason::MissingKey,
             ErrorReason::AuthFailed,
             ErrorReason::ModelNotFound,
+            ErrorReason::ModelUnavailable,
             ErrorReason::UnsupportedParam,
             ErrorReason::ContextLengthExceeded,
             ErrorReason::Cancelled,
