@@ -165,6 +165,7 @@ ContextCompactionFailed {
 - 摘要失败时记录 `bounded_journal_facts`，从原始 journal 提取带 seq、调用 ID、成功／错误状态、partial、dispatch 状态和 DetailRef 的事实摘录；摘录按每条 512 bytes、整体 4,096 bytes 保留首尾并明确标注省略，随后持久化为注明 `Summary unavailable` 的 ContextCompacted。原始参数和完整结果仍在 TaskLine / DetailBook，降级不编造结果。
 - renderer 先尝试完整摘要，再按 1,024 / 512 / 128 bytes 保留首尾并重新计量；缩短摘要仍保留来源 seq 和禁止重复已完成操作的提示。已闭合旧轮次可全部压缩，当前输入和 pending batch 不参与删减。普通工具预览截短后带 `[ok]` / `[error]`，partial 元数据也继续可见。
 - detail_get 的完整页带原始来源和 offset，保持原子性。若可选摘要挤占当前分页配对或错误指引，可省略摘要来保留最近完整分页协议。所有候选都失败时只返回零预览的 mandatory 视图供最终预算检查，不再恢复完整预览。
+- 模型视图的分页 JSON 只消除值相同的重复别名：顶层 `key` 由 `detail_ref.key` 表达、`applied_limit` 由 `applied_bytes` 表达；原始分页结果及全部字段仍完整保存在 DetailBook。分页尺寸投影与真正请求使用同一 renderer，payload、来源、offset、next_offset、eof、partial、额度和编码不变，避免固定工具开销较大时重复包装把每页有效载荷挤到十几字节。
 - 不得丢 system、当前 goal、当前 open turn、未完成 batch、pending call/审批/结果语义。无法在 hard budget 内保留这些内容时以 `context_budget_exceeded` 结束，不发送非法请求。
 - provider 拒绝正常请求仍按现有 provider 错误映射；core 不因 context error 自动删参数、删工具调用或重复执行副作用。
 
@@ -232,3 +233,7 @@ review 放行后按两个提交推进：
 随后同日的服务失败复现中，终态 HTTP 503 返回 `no_available_channel`（“没有配置支持该模型的渠道”）。只能据此确认该次请求没有可用渠道；不能推断全局服务故障或密钥配置错误。旧版摘要失败记录没有保留分类，约 61 秒等待也不能归因于 Core 的 120 秒 model timeout。此处客户端修复不证明上游渠道已经恢复。
 
 补充本地验收覆盖 HTTP 503 摘要降级、provider timeout 与协议失败的脱敏分类、多 leaf 共用时限、摘要中取消、失败后继续“你好”及已成功写操作不重执行。C ABI 的 loopback HTTP fixture 验证 502/503/504 各只有一次 stream 请求，保留 retryable/status，后续显式继续成功；既有协议修复 fallback 保持单次 nonstream 重试。无真实模型请求、窗口操作或 ABI 变更。
+
+2026-11-20：Desktop glass 的有效分页连续但每页仅 13–25 bytes，最终触发默认 20 轮上限；当前工具清单含 Core 工具的序列化 ToolSpec 为 4,759 bytes，旧分页 fixture 为 4,668。新增本地 4,759-byte 固定开销及 1,107-byte JSON 原文回归，先复现小分页／无可用页，再验证分页包装去重后的完整重建、每次请求预算以及后续保存；不改变窗口、预留、估算或轮数。`max turns` 的 Error.reason 改为非重试的 `budget_exceeded`，保留 RunFinished 的原 status/reason；与输入上下文不足的 `context_budget_exceeded` 区分。
+
+同日使用新 release 运行 Desktop 已有 `realCoreGlassEditPreviewSave` 单例（offscreen + localhost provider，未修改 Desktop）：12 页、每页 78–107 bytes，offset 从 0 连续到 1,107，EOF 后保存并完成最终回答，总计 17 次推进，默认 20 轮内通过。读回原文与 SDK 的 420 点 CAM 结果比对通过，确认来源 key `f0ae2f097ec4406724218f44f11c57e800481992c3fc82823e009dcc725db2b1` 确为所需结果，且未发生嵌套分页或重复写操作。

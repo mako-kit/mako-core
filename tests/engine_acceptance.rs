@@ -735,11 +735,23 @@ async fn max_turns_is_recorded_as_budget_exceeded() {
     let engine = Engine::new(config, Arc::new(AlwaysCallModel), ToolRegistry::new()).unwrap();
     let (handle, mut events) = engine.submit("loop".into()).await.unwrap();
 
+    let mut error_reason = None;
     while let Some(envelope) = events.recv().await {
-        if matches!(envelope.event, Event::Error { .. }) {
+        if let Event::Error {
+            reason,
+            retryable,
+            http_status,
+            message,
+        } = envelope.event
+        {
+            error_reason = Some(reason);
+            assert!(!retryable);
+            assert_eq!(http_status, None);
+            assert!(message.contains("max turns"));
             break;
         }
     }
+    assert_eq!(error_reason, Some(ErrorReason::BudgetExceeded));
     assert_eq!(handle.status(), RunStatus::BudgetExceeded);
     assert_eq!(
         engine.task_view().unwrap().status,

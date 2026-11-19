@@ -206,6 +206,8 @@ poll: 1 POLL_OK / 2 POLL_EMPTY / 3 POLL_CLOSED / 4 POLL_BUFFER_TOO_SMALL
 | `model_unavailable` | false | HTTP 403 且结构化 error.message 精确为 `This model is not available in your region.`、error.code 为数字 403；Auto 可换其他模型，手动不重试 |
 | `unsupported_param` | false | 400 + unsupported/unknown parameter |
 | `context_length_exceeded` | false | 上下文超限 |
+| `context_budget_exceeded` | false | 完整请求的必要输入超出冻结上下文预算 |
+| `budget_exceeded` | false | run 的推进轮数达到 max_turns；RunFinished.status=budget_exceeded，reason=max turns |
 | `cancelled` | false | 用户取消 |
 | `worker_missing` | false | worker 未启动/不可用 |
 | `tool_failed` | false | 工具执行失败 |
@@ -215,7 +217,7 @@ poll: 1 POLL_OK / 2 POLL_EMPTY / 3 POLL_CLOSED / 4 POLL_BUFFER_TOO_SMALL
 ### 11.3 分类落点
 
 - `ModelError::reason()/retryable()/http_status()`：集中把 transport/HTTP body 分类一次；engine 不重复解析文本。
-- `engine`：`LoopOutcome::Failed` 携带结构化错误；`Cancelled → cancelled`、超时 → `timeout`、其余未知 → `internal`。
+- `engine`：`LoopOutcome::Failed` 携带结构化错误；`Cancelled → cancelled`、超时 → `timeout`、推进轮数用尽 → `budget_exceeded`、其余未知 → `internal`。新增原因不增加 C ABI 符号；旧宿主应保留未知 reason 的原始 message，不能把确定的资源限制解释为内部崩溃。
 - `ToolOutput`：新增 `error_reason`；`ToolError::WorkerUnavailable` 由 confined worker 启动/通信失败产生 → `worker_missing`，其余工具失败 → `tool_failed`。
 - `message` 只为人类阅读；`reason` 是壳侧唯一机器依据。
 - HTTP 502/503/504 优先按 status 分类，不让 body 中的模型／参数／context 字样覆盖临时服务错误。retryable 表示后续调用者可重试，不触发立即重试或工具重放。stream → nonstream fallback 只修复协议异常或明确拒绝 stream 的 HTTP 400/405/422/501；服务不可用、限流、认证、context 和能力拒绝保持原错误。Core 不进行无限自动重试。

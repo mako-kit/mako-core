@@ -2435,7 +2435,7 @@ fn projected_detail_page_fits(
 ) -> Result<bool, EngineError> {
     let exempt = pending_call_keys(entries);
     let tools = inner.tool_specs();
-    let page = String::from_utf8_lossy(content).into_owned();
+    let page = render_detail_page(content);
     for keep_turns in (1..=6).rev() {
         for include_summary in [true, false] {
             let mut messages = render_working_view_with_detail_preview(
@@ -2888,7 +2888,7 @@ fn render_tool_result_with_limit(
         // A detail page already carries the original DetailRef and an explicit
         // byte range. Pointing a truncated page at its own storage blob creates
         // a nested paging target that can never advance through the source.
-        return String::from_utf8_lossy(content).into_owned();
+        return render_detail_page(content);
     }
     let mut rendered = render_detail_with_limit(content, detail, limit);
     if detail.bytes > limit as u64 {
@@ -2901,6 +2901,27 @@ fn render_tool_result_with_limit(
         ));
     }
     rendered
+}
+
+fn render_detail_page(content: &[u8]) -> String {
+    let original = String::from_utf8_lossy(content);
+    let Ok(Value::Object(mut page)) = serde_json::from_slice(content) else {
+        return original.into_owned();
+    };
+    // Keep the immutable tool result intact in DetailBook. In the model view,
+    // the source key and applied size each need only one canonical field.
+    // Duplicating them can leave mere bytes of payload under a tight budget.
+    if page.get("key").and_then(Value::as_str).is_some()
+        && page.get("key") == page.get("detail_ref").and_then(|detail| detail.get("key"))
+    {
+        page.remove("key");
+    }
+    if page.get("applied_limit").and_then(Value::as_u64).is_some()
+        && page.get("applied_limit") == page.get("applied_bytes")
+    {
+        page.remove("applied_limit");
+    }
+    Value::Object(page).to_string()
 }
 
 fn render_detail_with_limit(content: &[u8], detail: &DetailRef, limit: usize) -> String {
@@ -3244,7 +3265,7 @@ async fn finalize(
             terminal_status = RunStatus::BudgetExceeded;
             host_event = Some(Event::Error {
                 message: format!("budget exceeded: {reason}"),
-                reason: ErrorReason::Internal,
+                reason: ErrorReason::BudgetExceeded,
                 retryable: false,
                 http_status: None,
             });
@@ -4542,10 +4563,13 @@ mod tests {
         let value: Value = serde_json::from_str(&page_message).unwrap();
         assert_eq!(value["detail_ref"]["key"], source_detail.key);
         assert_eq!(value["detail_ref"]["bytes"], 1_107);
-        assert_eq!(value["key"], source_detail.key);
+        let original: Value = serde_json::from_slice(&page.content).unwrap();
+        assert_eq!(original["key"], source_detail.key);
+        assert_eq!(original["applied_limit"], 1_107);
+        assert!(value.get("key").is_none());
         assert_eq!(value["offset"], 0);
         assert_eq!(value["limit"], 2_048);
-        assert_eq!(value["applied_limit"], 1_107);
+        assert!(value.get("applied_limit").is_none());
         assert_eq!(value["applied_bytes"], 1_107);
         assert_eq!(value["next_offset"], 1_107);
         assert_eq!(value["remaining_budget_bytes"], 685);
@@ -4553,6 +4577,29 @@ mod tests {
         assert_eq!(value["partial"], false);
         assert_eq!(value["budget_limited"], false);
         assert_eq!(value["text"], source);
+    }
+
+    #[test]
+    fn detail_page_view_preserves_binary_payload_and_non_alias_metadata() {
+        let page = serde_json::json!({
+            "detail_ref": {"key": "source", "bytes": 3, "kind": "generic"},
+            "key": "source", "applied_limit": 3, "applied_bytes": 3,
+            "offset": 0, "next_offset": 3, "eof": true,
+            "encoding": "base64", "data": "AP8B"
+        });
+        let mut expected = page.clone();
+        expected.as_object_mut().unwrap().remove("key");
+        expected.as_object_mut().unwrap().remove("applied_limit");
+        let rendered: Value =
+            serde_json::from_str(&render_detail_page(&serde_json::to_vec(&page).unwrap())).unwrap();
+        assert_eq!(rendered, expected);
+        let mut distinct = page;
+        distinct["key"] = Value::String("different-source".into());
+        distinct["applied_limit"] = Value::from(4);
+        let rendered: Value =
+            serde_json::from_str(&render_detail_page(&serde_json::to_vec(&distinct).unwrap()))
+                .unwrap();
+        assert_eq!(rendered, distinct);
     }
 
     #[tokio::test]
@@ -4770,10 +4817,16 @@ mod tests {
 
     #[test]
     fn detail_get_splits_pages_to_fit_desktop_sized_fixed_overhead_and_allows_save() {
+        for (schema_bytes, system_bytes) in [(4_668, 320), (4_759, 323)] {
+            assert_detail_pages_fit_and_allow_save(schema_bytes, system_bytes);
+        }
+    }
+
+    fn assert_detail_pages_fit_and_allow_save(schema_bytes: usize, system_bytes: usize) {
         let dir = tempdir().unwrap();
         let mut config = EngineConfig::new(dir.path());
         let system_overhead = serde_json::to_vec(&Message::system("")).unwrap().len();
-        config.system_prompt = "s".repeat(320 - system_overhead);
+        config.system_prompt = "s".repeat(system_bytes - system_overhead);
         let engine = Engine::new(config, Arc::new(TextModel), ToolRegistry::new()).unwrap();
         let manifest = |description: String| {
             serde_json::json!({
@@ -4796,12 +4849,12 @@ mod tests {
             .chain(std::iter::once(detail_get_spec()))
             .collect::<Vec<_>>();
         let base_bytes = serde_json::to_vec(&base_tools).unwrap().len();
-        let description_bytes = 1 + 4_668 - base_bytes;
+        let description_bytes = 1 + schema_bytes - base_bytes;
         engine
             .register_host_tools(&manifest("d".repeat(description_bytes)))
             .unwrap();
         let tools = engine.inner.tool_specs();
-        assert_eq!(serde_json::to_vec(&tools).unwrap().len(), 4_668);
+        assert_eq!(serde_json::to_vec(&tools).unwrap().len(), schema_bytes);
 
         let options = engine
             .inner
@@ -4834,7 +4887,11 @@ mod tests {
                 )],
             })
             .unwrap();
-        let source = "p".repeat(1_107);
+        let source_wrapper = r#"{"id":"stable-id","payload":""}"#;
+        let source = source_wrapper.replace(
+            "\"\"",
+            &format!("\"{}\"", "p".repeat(1_107 - source_wrapper.len())),
+        );
         let source_detail = engine
             .inner
             .put_detail(DetailKind::Generic, source.as_bytes())
@@ -4854,6 +4911,7 @@ mod tests {
         let mut turn_id = 2u32;
         let mut pages = 0usize;
         let mut saw_partial = false;
+        let mut read_back = String::new();
         while offset < source_detail.bytes {
             let call_id = format!("call-page-{pages}");
             engine
@@ -4896,18 +4954,41 @@ mod tests {
                 .inner
                 .append(TaskEvent::ToolResulted {
                     turn_id,
-                    call_id,
+                    call_id: call_id.clone(),
                     detail,
                     is_error: false,
                     partial: None,
                 })
                 .unwrap();
+            let entries = engine.inner.replay().unwrap();
+            let messages = render_working_view_with_detail_preview(
+                &engine.inner,
+                &entries,
+                &HashSet::new(),
+                1,
+                0,
+                false,
+            )
+            .unwrap();
+            assert!(check_request_budget(&engine.inner, &messages, &tools, &options).is_ok());
+            let model_page: Value = serde_json::from_str(
+                &messages
+                    .iter()
+                    .find(|message| message.tool_call_id.as_deref() == Some(&call_id))
+                    .unwrap()
+                    .text_content()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(model_page["detail_ref"], value["detail_ref"]);
+            assert_eq!(model_page["text"], value["text"]);
+            read_back.push_str(model_page["text"].as_str().unwrap());
             offset += applied;
             turn_id += 1;
             pages += 1;
             assert!(
                 pages <= 15,
-                "paging must leave turns for save and final reply (offset={offset}, applied={applied})"
+                "paging must leave turns for save and final reply (schema={schema_bytes}, offset={offset}, applied={applied})"
             );
         }
         assert!(
@@ -4916,6 +4997,7 @@ mod tests {
         );
         assert!(saw_partial);
         assert_eq!(offset, 1_107);
+        assert_eq!(read_back, source);
 
         engine
             .inner
