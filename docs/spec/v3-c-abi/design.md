@@ -198,8 +198,8 @@ poll: 1 POLL_OK / 2 POLL_EMPTY / 3 POLL_CLOSED / 4 POLL_BUFFER_TOO_SMALL
 | reason | retryable | 源头 |
 |---|---|---|
 | `rate_limited` | true | HTTP 429 |
-| `endpoint_unreachable` | true | DNS/连接/TLS 失败 |
-| `timeout` | true | model/tool/后台 run 超时 |
+| `endpoint_unreachable` | true | DNS/连接/TLS 失败；HTTP 502/503（保留 http_status） |
+| `timeout` | true | model/tool/后台 run 超时；HTTP 408/504（保留 http_status） |
 | `missing_key` | false | 未配置 api key |
 | `auth_failed` | false | HTTP 401/403 |
 | `model_not_found` | false | 指向模型的 404 |
@@ -217,6 +217,7 @@ poll: 1 POLL_OK / 2 POLL_EMPTY / 3 POLL_CLOSED / 4 POLL_BUFFER_TOO_SMALL
 - `engine`：`LoopOutcome::Failed` 携带结构化错误；`Cancelled → cancelled`、超时 → `timeout`、其余未知 → `internal`。
 - `ToolOutput`：新增 `error_reason`；`ToolError::WorkerUnavailable` 由 confined worker 启动/通信失败产生 → `worker_missing`，其余工具失败 → `tool_failed`。
 - `message` 只为人类阅读；`reason` 是壳侧唯一机器依据。
+- HTTP 502/503/504 优先按 status 分类，不让 body 中的模型／参数／context 字样覆盖临时服务错误。retryable 表示后续调用者可重试，不触发立即重试或工具重放。stream → nonstream fallback 只修复协议异常或明确拒绝 stream 的 HTTP 400/405/422/501；服务不可用、限流、认证、context 和能力拒绝保持原错误。Core 不进行无限自动重试。
 
 ### 11.4 ABI 变更与兼容
 

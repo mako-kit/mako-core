@@ -156,6 +156,9 @@ ContextCompactionFailed {
 
 ## 7. 压缩失败与降级
 
+- 每次 working view 准备共用一个可选摘要 deadline：`min(model_timeout, 10 秒)`，从准备开始计时，所有 leaf、reducer 和缩减窗口后的重新选择都消耗同一余额。到期即使用确定性事实摘录；本次准备首次摘要失败后不再次请求摘要 provider。该时限不缩短正常推进请求的独立 model timeout，也不改变请求 token 预算。
+- 摘要请求复用正常模型调用的 control inbox，及时响应取消并保留收到的 steering/decision。取消会结束对应 usage attempt（Cancelled），随后退出 run，不写摘要失败／降级记录，也不派发下一推进请求；Core deadline 结束的 attempt 标为 TimedOut，不遗留 InProgress。
+- `ContextCompactionFailed.reason` 区分 HTTP、provider timeout、Core deadline、协议／回复形状、transport 失败，记录结构化 status/reason/retryable（有错误时）及 elapsed_ms/deadline_ms。不得记录 provider body、URL、transport 原始错误或凭证；旧记录只有 `summary provider failed` 时，无法追溯其原始分类。
 - 摘要请求超时/provider 失败/解析失败时先 append `ContextCompactionFailed`，原日志保持可用。
 - 摘要失败时记录 `bounded_journal_facts`，从原始 journal 提取带 seq、调用 ID、成功／错误状态、partial、dispatch 状态和 DetailRef 的事实摘录；摘录按每条 512 bytes、整体 4,096 bytes 保留首尾并明确标注省略，随后持久化为注明 `Summary unavailable` 的 ContextCompacted。原始参数和完整结果仍在 TaskLine / DetailBook，降级不编造结果。
 - renderer 先尝试完整摘要，再按 1,024 / 512 / 128 bytes 保留首尾并重新计量；缩短摘要仍保留来源 seq 和禁止重复已完成操作的提示。已闭合旧轮次可全部压缩，当前输入和 pending batch 不参与删减。普通工具预览截短后带 `[ok]` / `[error]`，partial 元数据也继续可见。
@@ -223,3 +226,7 @@ review 放行后按两个提交推进：
 `tests/context_management_acceptance.rs` 使用本地 fake provider 覆盖大结果后继续回答、连续任务后改文字颜色、长会话压缩与 reload、摘要失败／超长回复降级、失败后“你好”、工具配对和成功写操作不重执行；fake provider 对每次推进和内部摘要请求检查完整估算上界。另覆盖超大摘要源的多 leaf + 单 reducer。
 
 真实 Desktop 日志通过同文件的 ignored fixture 验证：设置 `MAKO_CONTEXT_REPRO_ROOT` 为 Desktop 的 `agent-task` 目录，运行 `cargo test --locked --test context_management_acceptance desktop_real_failure_journals_resume_locally_without_executing_tools -- --ignored`。测试只读两份原 TaskMemo，在临时目录中恢复失败前状态，采用原 system、tool schemas 和冻结 run profile，替换为本地 provider；断言恢复到下一次模型回答且工具执行次数为零。私人日志与原文不进入仓库。
+
+随后同日的服务失败复现中，终态 HTTP 503 返回 `no_available_channel`（“没有配置支持该模型的渠道”）。只能据此确认该次请求没有可用渠道；不能推断全局服务故障或密钥配置错误。旧版摘要失败记录没有保留分类，约 61 秒等待也不能归因于 Core 的 120 秒 model timeout。此处客户端修复不证明上游渠道已经恢复。
+
+补充本地验收覆盖 HTTP 503 摘要降级、provider timeout 与协议失败的脱敏分类、多 leaf 共用时限、摘要中取消、失败后继续“你好”及已成功写操作不重执行。C ABI 的 loopback HTTP fixture 验证 502/503/504 各只有一次 stream 请求，保留 retryable/status，后续显式继续成功；既有协议修复 fallback 保持单次 nonstream 重试。无真实模型请求、窗口操作或 ABI 变更。

@@ -286,10 +286,21 @@ impl ModelError {
         }
     }
 
-    /// Usage-capability rejection is never retried without the declared flag:
-    /// doing so would create an unrequested second billable attempt.
+    /// Fallback repairs a broken stream protocol, not endpoint availability.
+    /// Transient failures need a later caller retry, not an immediate second
+    /// billable request. Capability and other HTTP errors stay authoritative.
     pub fn allows_stream_fallback(&self) -> bool {
-        !matches!(self, Self::UsageCapability(_))
+        match self {
+            Self::Protocol(_) | Self::Request(_) => !self.retryable(),
+            Self::Http {
+                status: 400 | 405 | 422 | 501,
+                body,
+            } => {
+                let body = body.to_ascii_lowercase();
+                body.contains("stream") && !is_context_overflow(&body)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -298,6 +309,8 @@ fn classify_http(status: u16, body: &str) -> ErrorReason {
     match status {
         401 | 403 => ErrorReason::AuthFailed,
         429 => ErrorReason::RateLimited,
+        502 | 503 => ErrorReason::EndpointUnreachable,
+        504 => ErrorReason::Timeout,
         404 if body.contains("model") => ErrorReason::ModelNotFound,
         408 => ErrorReason::Timeout,
         _ if is_context_overflow(&body) => ErrorReason::ContextLengthExceeded,
@@ -582,6 +595,36 @@ mod tests {
         };
         assert_eq!(err.reason(), ErrorReason::ContextLengthExceeded);
         assert!(!err.retryable());
+    }
+
+    #[test]
+    fn stream_fallback_only_repairs_protocol_or_explicit_stream_rejection() {
+        for (status, body, fallback) in [
+            (400, "unsupported stream", true),
+            (405, "stream not supported", true),
+            (422, "stream not supported", true),
+            (501, "stream not implemented", true),
+            (400, "stream MAXIMUM CONTEXT LENGTH exceeded", false),
+            (400, "unsupported temperature", false),
+            (401, "invalid key", false),
+            (429, "stream rate limit", false),
+            (502, "stream unavailable", false),
+            (503, "no_available_channel", false),
+            (504, "stream timeout", false),
+        ] {
+            assert_eq!(
+                ModelError::Http {
+                    status,
+                    body: body.into()
+                }
+                .allows_stream_fallback(),
+                fallback
+            );
+        }
+        assert!(ModelError::Protocol("broken stream".into()).allows_stream_fallback());
+        assert!(!ModelError::Request("connection refused".into()).allows_stream_fallback());
+        assert!(!ModelError::Timeout.allows_stream_fallback());
+        assert!(!ModelError::UnsupportedImages.allows_stream_fallback());
     }
 
     #[test]

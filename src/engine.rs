@@ -1019,8 +1019,8 @@ impl ControlInbox {
 
     /// Streaming counterpart to `chat`. Races the streaming model call against
     /// the control channel and timeout exactly like `chat`, while the client
-    /// pushes text deltas into `sink` as the stream arrives. On any stream
-    /// failure the caller falls back to non-streaming `chat`.
+    /// pushes text deltas into `sink` as the stream arrives. Recoverable stream
+    /// protocol failures may fall back to non-streaming `chat`.
     async fn chat_stream(
         &mut self,
         call: ModelCall<'_>,
@@ -1663,17 +1663,21 @@ async fn run_loop(
         }
 
         let tool_specs = inner.tool_specs();
+        let mut preparation =
+            ContextPreparation::new(&current_run_id, turn_id, inbox, inner.config.model_timeout);
         messages = prepare_working_view(
             inner,
             emitter,
-            &current_run_id,
-            turn_id,
+            &mut preparation,
             &exempt,
             &tool_specs,
             run_options,
         )
         .await?;
         inner.ensure_healthy()?;
+        if inbox.take_cancelled() {
+            return Ok(LoopOutcome::Cancelled { reason: None });
+        }
         if let Err(mut failure) = check_request_budget(inner, &messages, &tool_specs, run_options) {
             failure.message.push_str("; mandatory request cannot fit after history compaction: check the configured context profile, system prompt, tool definitions and current input");
             return Ok(LoopOutcome::Failed(failure));
@@ -4109,11 +4113,17 @@ mod tests {
         let tools = engine.inner.tool_specs();
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         let emitter = EventEmitter::new("run".into(), event_tx);
+        let (_control_tx, control_rx) = mpsc::unbounded_channel();
+        let mut context_inbox = ControlInbox::new(control_rx);
         let messages = prepare_working_view(
             &engine.inner,
             &emitter,
-            "run",
-            8,
+            &mut ContextPreparation::new(
+                "run",
+                8,
+                &mut context_inbox,
+                engine.inner.config.model_timeout,
+            ),
             &HashSet::new(),
             &tools,
             &options,
@@ -4163,11 +4173,17 @@ mod tests {
 
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         let emitter = EventEmitter::new("run".into(), event_tx);
+        let (_control_tx, control_rx) = mpsc::unbounded_channel();
+        let mut context_inbox = ControlInbox::new(control_rx);
         let messages = prepare_working_view(
             &engine.inner,
             &emitter,
-            "run",
-            21,
+            &mut ContextPreparation::new(
+                "run",
+                21,
+                &mut context_inbox,
+                engine.inner.config.model_timeout,
+            ),
             &HashSet::new(),
             &engine.inner.tool_specs(),
             &options,
@@ -4640,8 +4656,7 @@ mod tests {
         let messages = prepare_working_view(
             &engine.inner,
             &emitter,
-            "run",
-            3,
+            &mut ContextPreparation::new("run", 3, &mut inbox, engine.inner.config.model_timeout),
             &HashSet::new(),
             &tools,
             &options,

@@ -751,25 +751,19 @@ fn host_tool_cabi_compaction_bounds_fallback_before_recent_protocol() {
             }]
         });
         responses.push(LocalHttpResponse {
+            status: 200,
             content_type: "text/event-stream",
             body: stream_body(chunk),
         });
     }
     responses.push(LocalHttpResponse {
+        status: 503,
         content_type: "application/json",
-        body: json!({
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": format!("oversized older summary {}", "s".repeat(12_000))
-                },
-                "finish_reason": "stop"
-            }]
-        })
-        .to_string(),
+        body: json!({"error":{"code":"no_available_channel","message":"synthetic-summary-secret"}})
+            .to_string(),
     });
     responses.push(LocalHttpResponse {
+        status: 200,
         content_type: "text/event-stream",
         body: stream_body(json!({
             "choices": [{
@@ -845,6 +839,13 @@ fn host_tool_cabi_compaction_bounds_fallback_before_recent_protocol() {
     mako_engine_destroy(engine);
     server.join().unwrap();
 
+    let entries = FsTaskLine::open_read_only(temp.path().join("task"))
+        .unwrap()
+        .replay()
+        .unwrap();
+    assert!(entries.iter().any(|entry| matches!(&entry.event,
+        TaskEvent::ContextCompactionFailed { reason, .. }
+            if reason.contains("http_failure; http_status=Some(503)") && reason.contains("retryable=true") && !reason.contains("synthetic-summary-secret"))));
     let captured: Vec<_> = requests.try_iter().collect();
     assert_eq!(captured.len(), 9);
     let compaction_request: Value = serde_json::from_str(&captured[7].body).unwrap();
@@ -874,6 +875,79 @@ fn host_tool_cabi_compaction_bounds_fallback_before_recent_protocol() {
         let expected = format!("call-{}", index + 2);
         assert_eq!(assistant["tool_calls"][0]["id"], expected);
         assert_eq!(tool["tool_call_id"], expected);
+    }
+}
+
+#[test]
+fn temporary_http_failures_keep_status_and_retryability_without_stream_fallback() {
+    let (base_url, requests, server) = local_http_server_with_responses(vec![
+        LocalHttpResponse { status: 502, content_type: "application/json", body: "{}".into() },
+        LocalHttpResponse { status: 503, content_type: "application/json", body: json!({"error":{"code":"no_available_channel","message":"没有配置支持该模型的渠道"}}).to_string() },
+        LocalHttpResponse { status: 504, content_type: "application/json", body: "{}".into() },
+        LocalHttpResponse { status: 200, content_type: "text/event-stream", body: "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: [DONE]\n\n".into() },
+    ]);
+    let temp = TempDir::new().unwrap();
+    let config = json!({"taskdir":temp.path().join("task"),"base_url":base_url,"model":"fake","builtin_tools":false}).to_string();
+    let mut engine = ptr::null_mut();
+    let key = b"local-fake-key";
+    assert_eq!(
+        mako_engine_create_with_api_key(
+            config.as_ptr(),
+            config.len(),
+            key.as_ptr(),
+            key.len(),
+            &mut engine
+        ),
+        MAKO_OK
+    );
+    for (index, (status, reason)) in [
+        (502, "endpoint_unreachable"),
+        (503, "endpoint_unreachable"),
+        (504, "timeout"),
+        (200, ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut run = ptr::null_mut();
+        let goal = "你好";
+        let code = if index == 0 {
+            mako_submit(engine, goal.as_ptr(), goal.len(), &mut run)
+        } else {
+            mako_continue_task(engine, goal.as_ptr(), goal.len(), &mut run)
+        };
+        assert_eq!(code, MAKO_OK);
+        let events = drain_until_closed(run);
+        if status == 200 {
+            assert!(events
+                .iter()
+                .any(|e| event_type(e) == "done" && e["event"]["answer"] == "你好"));
+        } else {
+            let error = events.iter().find(|e| event_type(e) == "error").unwrap();
+            assert_eq!(error["event"]["reason"], reason);
+            assert_eq!(error["event"]["http_status"], status);
+            assert_eq!(error["event"]["retryable"], true);
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| event_type(e) == "model_usage" && e["event"]["state"] == "failed")
+                .count(),
+            usize::from(status != 200)
+        );
+        mako_run_destroy(run);
+    }
+    mako_engine_destroy(engine);
+    server.join().unwrap();
+    let captured = requests.try_iter().collect::<Vec<_>>();
+    assert_eq!(
+        captured.len(),
+        4,
+        "one physical request per explicit caller attempt"
+    );
+    for request in captured {
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["stream"], true);
     }
 }
 
@@ -1122,6 +1196,7 @@ struct CapturedHttpRequest {
 }
 
 struct LocalHttpResponse {
+    status: u16,
     content_type: &'static str,
     body: String,
 }
@@ -1151,6 +1226,7 @@ fn local_stream_server_with_bodies(
         response_bodies
             .into_iter()
             .map(|body| LocalHttpResponse {
+                status: 200,
                 content_type: "text/event-stream",
                 body,
             })
@@ -1229,7 +1305,8 @@ fn local_http_server_with_responses(
                 .unwrap();
 
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {} Fake\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.status,
                 response.content_type,
                 response.body.len(),
                 response.body

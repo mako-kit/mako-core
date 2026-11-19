@@ -2,11 +2,45 @@
 
 use super::*;
 
+pub(super) struct ContextPreparation<'a> {
+    run_id: &'a str,
+    turn_id: u32,
+    inbox: &'a mut ControlInbox,
+    started: tokio::time::Instant,
+    allowance: Duration,
+    summary_failure: Option<String>,
+}
+
+impl<'a> ContextPreparation<'a> {
+    pub(super) fn new(
+        run_id: &'a str,
+        turn_id: u32,
+        inbox: &'a mut ControlInbox,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            run_id,
+            turn_id,
+            inbox,
+            started: tokio::time::Instant::now(),
+            allowance: timeout.min(Duration::from_secs(10)),
+            summary_failure: None,
+        }
+    }
+
+    fn diagnostic(&self, category: &str) -> String {
+        format!(
+            "summary {category}; elapsed_ms={}; deadline_ms={}",
+            self.started.elapsed().as_millis(),
+            self.allowance.as_millis()
+        )
+    }
+}
+
 pub(super) async fn prepare_working_view(
     inner: &EngineInner,
     emitter: &EventEmitter,
-    run_id: &str,
-    turn_id: u32,
+    step: &mut ContextPreparation<'_>,
     exempt: &HashSet<(u32, String)>,
     tools: &[ToolSpec],
     run_options: &ResolvedRunOptions,
@@ -66,16 +100,10 @@ pub(super) async fn prepare_working_view(
             continue;
         }
         if let Some(range) = working_view_plan(&entries, keep).older_range {
-            compact_range(
-                inner,
-                emitter,
-                run_id,
-                turn_id,
-                &entries,
-                range,
-                run_options,
-            )
-            .await?;
+            compact_range(inner, emitter, step, &entries, range, run_options).await?;
+            if step.inbox.take_cancelled() {
+                return Ok(Vec::new());
+            }
             entries = inner.replay()?;
         }
         if let Some(messages) =
@@ -91,8 +119,7 @@ pub(super) async fn prepare_working_view(
 async fn compact_range(
     inner: &EngineInner,
     emitter: &EventEmitter,
-    run_id: &str,
-    turn_id: u32,
+    step: &mut ContextPreparation<'_>,
     entries: &[Journaled],
     range: SeqRange,
     run_options: &ResolvedRunOptions,
@@ -102,13 +129,22 @@ async fn compact_range(
         .unwrap_or(0);
     if covered < range.end {
         let facts = compaction_facts(inner, entries, range)?;
-        let summary_result =
-            summarize_history(inner, emitter, run_id, turn_id, &facts, run_options).await?;
+        let summary_result = if let Some(reason) = &step.summary_failure {
+            Err(reason.clone())
+        } else {
+            summarize_history(inner, emitter, step, &facts, run_options).await?
+        };
+        // Cancellation is a terminal control event, not a failed summary.
+        // Every physical attempt has already been finalized by summary_request.
+        if step.inbox.take_cancelled() {
+            return Ok(());
+        }
         let summary = match summary_result {
             Ok(summary) => summary,
             Err(reason) => {
+                step.summary_failure = Some(reason.clone());
                 inner.append(TaskEvent::ContextCompactionFailed {
-                    for_run_id: run_id.to_owned(),
+                    for_run_id: step.run_id.to_owned(),
                     candidate_seq: range,
                     reason,
                     fallback: "bounded_journal_facts".into(),
@@ -133,7 +169,7 @@ async fn compact_range(
         inner.append(TaskEvent::ContextCompacted {
             version: 1,
             compaction_id: Uuid::new_v4().to_string(),
-            for_run_id: run_id.to_owned(),
+            for_run_id: step.run_id.to_owned(),
             covered_seq: range,
             summary,
             source_detail_refs: detail_refs_in_range(entries, range),
@@ -227,8 +263,7 @@ fn summary_messages(source: &str) -> Vec<Message> {
 async fn summary_request(
     inner: &EngineInner,
     emitter: &EventEmitter,
-    run_id: &str,
-    turn_id: u32,
+    step: &mut ContextPreparation<'_>,
     source: &str,
     options: &ResolvedRunOptions,
 ) -> Result<Result<String, String>, EngineError> {
@@ -238,48 +273,75 @@ async fn summary_request(
             "summary source cannot fit the frozen context budget".into()
         ));
     }
+    let remaining = step.allowance.saturating_sub(step.started.elapsed());
+    if remaining.is_zero() {
+        return Ok(Err(step.diagnostic("deadline_exceeded")));
+    }
     let request_id = Uuid::new_v4().to_string();
     let mut recorder = AttemptRecorder::start(
         inner,
         emitter.clone(),
         AttemptSpec {
-            run_id,
-            turn_id: Some(turn_id),
+            run_id: step.run_id,
+            turn_id: Some(step.turn_id),
             request_id: &request_id,
             attempt_index: 1,
             purpose: ModelRequestPurpose::Compaction,
             model: options.model.clone(),
         },
     )?;
-    let result = tokio::time::timeout(
-        inner.config.model_timeout,
-        inner
-            .model
-            .chat_with_usage(&messages, &[], options, &mut recorder),
-    )
-    .await;
-    recorder.finish(match &result {
-        Ok(Ok(_)) => ModelAttemptState::Succeeded,
-        Ok(Err(_)) => ModelAttemptState::Failed,
-        Err(_) => ModelAttemptState::TimedOut,
-    })?;
+    // Journal fsync also consumes the shared deadline. Recompute after the
+    // attempt starts so slow persistence cannot extend provider waiting.
+    let remaining = step.allowance.saturating_sub(step.started.elapsed());
+    let result = if remaining.is_zero() {
+        ChatOutcome::Timeout
+    } else {
+        step.inbox
+            .chat(
+                ModelCall {
+                    model: inner.model.as_ref(),
+                    messages: &messages,
+                    tools: &[],
+                    options,
+                    timeout: remaining,
+                },
+                &mut recorder,
+            )
+            .await
+    };
+    recorder.finish(attempt_state(&result))?;
     Ok(match result {
-        Ok(Ok(reply)) if reply.tool_calls.is_empty() => reply
+        ChatOutcome::Reply(reply) if reply.tool_calls.is_empty() => reply
             .text
             .filter(|text| !text.trim().is_empty() && text.len() <= 1024)
-            .ok_or_else(|| "summary model returned empty or oversized text".into()),
-        Ok(Ok(_)) => Err("summary model returned tool calls".into()),
-        // Avoid persisting a provider body that may echo credentials/content.
-        Ok(Err(_)) => Err("summary provider failed".into()),
-        Err(_) => Err("summary request timed out".into()),
+            .ok_or_else(|| step.diagnostic("invalid_reply: empty_or_oversized_text")),
+        ChatOutcome::Reply(_) => Err(step.diagnostic("invalid_reply: tool_calls")),
+        // Only structured fields enter the journal: never a body, URL,
+        // transport message or credential echoed by the provider.
+        ChatOutcome::Failed(err) => {
+            let category = match &err {
+                ModelError::Http { .. } => "http_failure",
+                ModelError::Timeout => "provider_timeout",
+                ModelError::Protocol(_) => "protocol_failure",
+                ModelError::Request(_) => "transport_failure",
+                _ => "provider_failure",
+            };
+            Err(step.diagnostic(&format!(
+                "{category}; http_status={:?}; reason={:?}; retryable={}",
+                err.http_status(),
+                err.reason(),
+                err.retryable()
+            )))
+        }
+        ChatOutcome::Timeout => Err(step.diagnostic("deadline_exceeded")),
+        ChatOutcome::Cancelled => Err(step.diagnostic("cancelled")),
     })
 }
 
 async fn summarize_history(
     inner: &EngineInner,
     emitter: &EventEmitter,
-    run_id: &str,
-    turn_id: u32,
+    step: &mut ContextPreparation<'_>,
     facts: &[String],
     options: &ResolvedRunOptions,
 ) -> Result<Result<String, String>, EngineError> {
@@ -324,7 +386,7 @@ async fn summarize_history(
     }
     let mut leaves = Vec::new();
     for chunk in chunks {
-        match summary_request(inner, emitter, run_id, turn_id, chunk, options).await? {
+        match summary_request(inner, emitter, step, chunk, options).await? {
             Ok(summary) => leaves.push(summary),
             Err(reason) => return Ok(Err(reason)),
         }
@@ -332,7 +394,7 @@ async fn summarize_history(
     if leaves.len() == 1 {
         return Ok(Ok(leaves.remove(0)));
     }
-    summary_request(inner, emitter, run_id, turn_id, &leaves.join("\n"), options).await
+    summary_request(inner, emitter, step, &leaves.join("\n"), options).await
 }
 
 fn current_run_uses_detail_get(entries: &[Journaled]) -> bool {
@@ -734,6 +796,17 @@ fn request_budget_breakdown(messages: &[Message], tools: &[ToolSpec]) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_summary_allowance_is_capped_without_extending_shorter_model_timeouts() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut inbox = ControlInbox::new(rx);
+        for (configured, expected) in [(120, 10), (3, 3), (0, 0)] {
+            let step =
+                ContextPreparation::new("run", 1, &mut inbox, Duration::from_secs(configured));
+            assert_eq!(step.allowance, Duration::from_secs(expected));
+        }
+    }
 
     fn journal(events: Vec<TaskEvent>) -> Vec<Journaled> {
         events

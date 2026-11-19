@@ -14,6 +14,9 @@ enum SummaryMode {
     Success,
     Failure,
     Oversized,
+    Slow(Duration),
+    ProviderTimeout,
+    Http,
 }
 
 struct LocalModel {
@@ -82,12 +85,19 @@ impl ModelClient for LocalModel {
         assert_paired(messages);
         if tools.is_empty() {
             self.summaries.lock().unwrap().push(messages.to_vec());
+            if let SummaryMode::Slow(delay) = self.summary_mode {
+                tokio::time::sleep(delay).await;
+                return Ok(ModelReply::text("write succeeded; text-42 exists"));
+            }
             return match self.summary_mode {
                 SummaryMode::Success => Ok(ModelReply::text(
                     "text-42 exists; approved red (#ff0000); project.apply succeeded. Continue from actual state; do not repeat completed writes.",
                 )),
                 SummaryMode::Failure => Err(ModelError::Protocol("local summary failure".into())),
                 SummaryMode::Oversized => Ok(ModelReply::text("摘要".repeat(2000))),
+                SummaryMode::ProviderTimeout => Err(ModelError::Timeout),
+                SummaryMode::Http => Err(ModelError::Http { status: 503, body: "synthetic-secret-do-not-journal".into() }),
+                SummaryMode::Slow(_) => unreachable!(),
             };
         }
         self.advances.lock().unwrap().push(messages.to_vec());
@@ -160,7 +170,17 @@ fn engine(
     model: Arc<LocalModel>,
     effects: Arc<Mutex<Vec<String>>>,
 ) -> Engine {
+    engine_with_timeout(dir, model, effects, Duration::from_secs(120))
+}
+
+fn engine_with_timeout(
+    dir: &std::path::Path,
+    model: Arc<LocalModel>,
+    effects: Arc<Mutex<Vec<String>>>,
+    timeout: Duration,
+) -> Engine {
     let mut config = EngineConfig::new(dir);
+    config.model_timeout = timeout;
     config.system_prompt = "s".repeat(270);
     config.max_turns = 100;
     Engine::new_with_policy(
@@ -340,7 +360,16 @@ async fn long_conversation_compacts_in_bounded_requests_and_reuses_checkpoint_af
 
 #[tokio::test]
 async fn summary_failure_or_oversized_reply_preserves_facts_and_continues_without_rewriting() {
-    for mode in [SummaryMode::Failure, SummaryMode::Oversized] {
+    for (mode, category) in [
+        (SummaryMode::Failure, "protocol_failure"),
+        (SummaryMode::Oversized, "invalid_reply"),
+        (SummaryMode::ProviderTimeout, "provider_timeout"),
+        (
+            SummaryMode::Slow(Duration::from_secs(60)),
+            "deadline_exceeded",
+        ),
+        (SummaryMode::Http, "http_failure; http_status=Some(503)"),
+    ] {
         let dir = tempdir().unwrap();
         let effects = Arc::new(Mutex::new(Vec::new()));
         let model = LocalModel::new(
@@ -354,7 +383,12 @@ async fn summary_failure_or_oversized_reply_preserves_facts_and_continues_withou
             ],
             mode,
         );
-        let engine = engine(dir.path(), model.clone(), effects.clone());
+        let engine = engine_with_timeout(
+            dir.path(),
+            model.clone(),
+            effects.clone(),
+            Duration::from_secs(1),
+        );
         assert_eq!(
             terminal(engine.submit("save red text-42".into()).await.unwrap())
                 .await
@@ -364,7 +398,16 @@ async fn summary_failure_or_oversized_reply_preserves_facts_and_continues_withou
         assert_eq!(effects.lock().unwrap().len(), 1);
         let memo = engine.export(None).await.unwrap();
         assert!(memo.payload.taskline.iter().any(|e| matches!(&e.event,
-            TaskEvent::ContextCompactionFailed { fallback, .. } if fallback == "bounded_journal_facts")));
+            TaskEvent::ContextCompactionFailed { fallback, reason, .. }
+                if fallback == "bounded_journal_facts" && reason.contains(category))));
+        assert!(!serde_json::to_string(&memo)
+            .unwrap()
+            .contains("synthetic-secret-do-not-journal"));
+        assert_eq!(model.summaries.lock().unwrap().len(), 1);
+        if matches!(mode, SummaryMode::Slow(_)) {
+            assert!(memo.payload.taskline.iter().any(|e| matches!(&e.event,
+                TaskEvent::ModelUsageSnapshot { snapshot } if snapshot.purpose == ModelRequestPurpose::Compaction && snapshot.state == ModelAttemptState::TimedOut)));
+        }
         assert!(model
             .advances
             .lock()
@@ -376,6 +419,135 @@ async fn summary_failure_or_oversized_reply_preserves_facts_and_continues_withou
                 .text_content()
                 .is_some_and(|s| s.contains("succeeded") && s.contains("saved-write"))));
     }
+}
+
+#[tokio::test]
+async fn optional_summary_shares_one_deadline_across_leaves_and_continues() {
+    let dir = tempdir().unwrap();
+    let effects = Arc::new(Mutex::new(Vec::new()));
+    let model = LocalModel::new(
+        vec![
+            Ok(call(
+                "saved",
+                "project.apply",
+                json!({"payload":"大".repeat(4000)}),
+            )),
+            Ok(ModelReply::text("continued")),
+        ],
+        SummaryMode::Slow(Duration::from_millis(200)),
+    );
+    let engine = engine_with_timeout(
+        dir.path(),
+        model.clone(),
+        effects.clone(),
+        Duration::from_millis(300),
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(
+        terminal(engine.submit("save".into()).await.unwrap()).await,
+        (RunStatus::Done, "continued".into())
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!((1..=2).contains(&model.summaries.lock().unwrap().len()));
+    assert_eq!(effects.lock().unwrap().len(), 1);
+    let memo = engine.export(None).await.unwrap();
+    assert!(memo.payload.taskline.iter().any(|e| matches!(&e.event,
+        TaskEvent::ContextCompactionFailed { reason, .. } if reason.contains("deadline_exceeded") && reason.contains("deadline_ms=300"))));
+}
+
+#[tokio::test]
+async fn cancelling_optional_summary_finalizes_attempt_without_advancing_or_repeating_write() {
+    let dir = tempdir().unwrap();
+    let effects = Arc::new(Mutex::new(Vec::new()));
+    let model = LocalModel::new(
+        vec![
+            Ok(call(
+                "saved",
+                "project.apply",
+                json!({"payload":"大".repeat(1800)}),
+            )),
+            Ok(ModelReply::text("你好")),
+        ],
+        SummaryMode::Slow(Duration::from_secs(60)),
+    );
+    let engine = engine(dir.path(), model.clone(), effects.clone());
+    let (handle, mut events) = engine.submit("save".into()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            if matches!(
+                event.event,
+                Event::ModelUsage {
+                    purpose: ModelRequestPurpose::Compaction,
+                    state: ModelAttemptState::InProgress,
+                    ..
+                }
+            ) {
+                handle.cancel().await.unwrap();
+                break;
+            }
+        }
+        while events.recv().await.is_some() {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(handle.status(), RunStatus::Cancelled);
+    assert_eq!(model.advances.lock().unwrap().len(), 1);
+    let memo = engine.export(None).await.unwrap();
+    assert!(!memo.payload.taskline.iter().any(|e| matches!(
+        e.event,
+        TaskEvent::ContextCompacted { .. } | TaskEvent::ContextCompactionFailed { .. }
+    )));
+    assert!(memo.payload.taskline.iter().any(|e| matches!(&e.event,
+        TaskEvent::ModelUsageSnapshot { snapshot } if snapshot.purpose == ModelRequestPurpose::Compaction && snapshot.state == ModelAttemptState::Cancelled)));
+    // The existing succeeded effect is in the journal; only a later model
+    // request is made. Bound this next optional summary by a small deadline.
+    let memo_dir = tempdir().unwrap();
+    let mut config = EngineConfig::new(memo_dir.path());
+    config.model_timeout = Duration::from_millis(20);
+    config.system_prompt = "s".repeat(270);
+    let loaded = Engine::load_with_policy(
+        config,
+        model,
+        registry(effects.clone()),
+        &memo,
+        Arc::new(SimpleToolPolicy::new(Vec::new(), ApprovalMode::FullAccess)),
+    )
+    .unwrap();
+    assert_eq!(
+        terminal(loaded.continue_task("你好".into()).await.unwrap()).await,
+        (RunStatus::Done, "你好".into())
+    );
+    assert_eq!(effects.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_503_after_a_successful_write_allows_later_hello_without_replaying_effects() {
+    let dir = tempdir().unwrap();
+    let effects = Arc::new(Mutex::new(Vec::new()));
+    let model = LocalModel::new(
+        vec![
+            Ok(call("saved", "project.apply", json!({"color":"#ff0000"}))),
+            Err(ModelError::Http {
+                status: 503,
+                body: "no_available_channel".into(),
+            }),
+            Ok(ModelReply::text("你好")),
+        ],
+        SummaryMode::Failure,
+    );
+    let engine = engine(dir.path(), model.clone(), effects.clone());
+    assert_eq!(
+        terminal(engine.submit("save".into()).await.unwrap())
+            .await
+            .0,
+        RunStatus::Failed
+    );
+    assert_eq!(
+        terminal(engine.continue_task("你好".into()).await.unwrap()).await,
+        (RunStatus::Done, "你好".into())
+    );
+    assert_eq!(effects.lock().unwrap().len(), 1);
+    assert_eq!(model.advances.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
