@@ -75,13 +75,18 @@ impl ModelClient for RecordingOptionsModel {
     async fn chat_with_options(
         &self,
         _messages: &[Message],
-        _tools: &[ToolSpec],
+        tools: &[ToolSpec],
         options: &ResolvedRunOptions,
     ) -> Result<ModelReply, ModelError> {
         self.calls.lock().unwrap().push(SeenCall {
-            path: "chat",
+            path: if tools.is_empty() { "summary" } else { "chat" },
             options: options.clone(),
         });
+        if tools.is_empty() {
+            return Ok(ModelReply::text(
+                "The earlier image was inspected; first task completed.",
+            ));
+        }
         Ok(self
             .replies
             .lock()
@@ -169,15 +174,24 @@ async fn adjacent_runs_freeze_options_across_stream_retry_and_images() {
     drain(events).await;
 
     let calls = model.calls();
-    assert_eq!(calls.len(), 6);
-    assert_eq!(&calls[0].options, &resolve(&first));
-    assert_eq!(&calls[1].options, &resolve(&first));
-    assert_eq!(&calls[2].options, &resolve(&first));
-    assert_eq!(&calls[3].options, &resolve(&first));
-    assert_eq!(&calls[4].options, &resolve(&second));
-    assert_eq!(&calls[5].options, &resolve(&second));
+    let advances: Vec<_> = calls.iter().filter(|call| call.path != "summary").collect();
+    assert_eq!(advances.len(), 6);
+    for call in &advances[..4] {
+        assert_eq!(call.options, resolve(&first));
+    }
+    for call in &advances[4..] {
+        assert_eq!(call.options, resolve(&second));
+    }
+    let summaries: Vec<_> = calls.iter().filter(|call| call.path == "summary").collect();
+    assert!(
+        !summaries.is_empty(),
+        "the old image is closed optional history"
+    );
+    assert!(summaries
+        .iter()
+        .all(|call| call.options == resolve(&second)));
     assert_eq!(
-        calls.iter().map(|call| call.path).collect::<Vec<_>>(),
+        advances.iter().map(|call| call.path).collect::<Vec<_>>(),
         ["stream", "chat", "stream", "chat", "stream", "chat"]
     );
 

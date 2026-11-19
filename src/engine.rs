@@ -43,6 +43,9 @@ use crate::tools::{
     ToolPolicyRequest, ToolRegistry, ToolSpec,
 };
 
+mod context;
+use context::*;
+
 /// Maximum amount of a tool result placed in the model view. The full result
 /// remains in the DetailBook (D3).
 pub const MAX_INLINE_BYTES: usize = 64 * 1024;
@@ -1671,7 +1674,8 @@ async fn run_loop(
         )
         .await?;
         inner.ensure_healthy()?;
-        if let Err(failure) = check_request_budget(inner, &messages, &tool_specs, run_options) {
+        if let Err(mut failure) = check_request_budget(inner, &messages, &tool_specs, run_options) {
+            failure.message.push_str("; mandatory request cannot fit after history compaction: check the configured context profile, system prompt, tool definitions and current input");
             return Ok(LoopOutcome::Failed(failure));
         }
         let source_upto_seq = lock(&inner.taskline).next_seq().saturating_sub(1);
@@ -1796,471 +1800,6 @@ fn request_sha256(
 ) -> String {
     let payload = serde_json::to_vec(&(messages, tools, options)).unwrap_or_default();
     hex::encode(Sha256::digest(payload))
-}
-
-async fn prepare_working_view(
-    inner: &EngineInner,
-    emitter: &EventEmitter,
-    run_id: &str,
-    turn_id: u32,
-    exempt: &HashSet<(u32, String)>,
-    tools: &[ToolSpec],
-    run_options: &ResolvedRunOptions,
-) -> Result<Vec<Message>, EngineError> {
-    let entries = inner.replay()?;
-    let profile = &run_options.context_profile;
-    let hard = u64::from(profile.effective_context_tokens - profile.reserved_output_tokens);
-    let soft = (u64::from(profile.effective_context_tokens) * 70 / 100).min(hard);
-    if estimate_journal_upper(&entries, inner, tools, profile.safety_margin_tokens) < soft {
-        let messages = hydrate(inner, &entries, exempt)?;
-        if check_request_budget(inner, &messages, tools, run_options).is_ok() {
-            return Ok(messages);
-        }
-    }
-
-    // Detail pages are already a bounded replacement for older raw results.
-    // Avoid an optional model compaction request while paging when the recent
-    // protocol can fit directly; this also keeps page offsets contiguous.
-    if current_run_uses_detail_get(&entries) {
-        for keep_turns in (1..=6).rev() {
-            if let Some(messages) =
-                fitting_working_view(inner, &entries, exempt, keep_turns, tools, run_options)?
-            {
-                return Ok(messages);
-            }
-        }
-    }
-
-    let plan = working_view_plan(&entries, 6);
-    if let Some(range) = plan.older_range {
-        let covered = latest_compaction(&entries, range.end)
-            .map(|(_, covered, _)| covered.end)
-            .unwrap_or(0);
-        if covered < range.end {
-            let candidates: Vec<_> = entries
-                .iter()
-                .filter(|entry| entry.seq >= range.start && entry.seq <= range.end)
-                .filter(|entry| {
-                    !matches!(
-                        entry.event,
-                        TaskEvent::RequestSnapshot { .. }
-                            | TaskEvent::ModelUsageSnapshot { .. }
-                            | TaskEvent::ContextCompacted { .. }
-                            | TaskEvent::ContextCompactionFailed { .. }
-                            | TaskEvent::ToolExecutionStarted { .. }
-                    )
-                })
-                .cloned()
-                .collect();
-            let source = serde_json::to_string(&candidates)
-                .map_err(|err| EngineError::Config(format!("working view serialization: {err}")))?;
-            let summary_messages = vec![
-                Message::system(
-                    "Summarize the task history faithfully. Preserve goals, decisions, tool names, outcomes, identifiers, and unresolved constraints. Do not invent facts.",
-                ),
-                Message::user(source),
-            ];
-            let summary_result = if check_request_budget(inner, &summary_messages, &[], run_options)
-                .is_err()
-            {
-                Err("summary source exceeds the frozen context budget".to_owned())
-            } else {
-                let request_id = Uuid::new_v4().to_string();
-                let mut recorder = AttemptRecorder::start(
-                    inner,
-                    emitter.clone(),
-                    AttemptSpec {
-                        run_id,
-                        turn_id: Some(turn_id),
-                        request_id: &request_id,
-                        attempt_index: 1,
-                        purpose: ModelRequestPurpose::Compaction,
-                        model: run_options.model.clone(),
-                    },
-                )?;
-                let result = tokio::time::timeout(
-                    inner.config.model_timeout,
-                    inner
-                        .model
-                        .chat_with_usage(&summary_messages, &[], run_options, &mut recorder),
-                )
-                .await;
-                let state = match &result {
-                    Ok(Ok(_)) => ModelAttemptState::Succeeded,
-                    Ok(Err(_)) => ModelAttemptState::Failed,
-                    Err(_) => ModelAttemptState::TimedOut,
-                };
-                recorder.finish(state)?;
-                match result {
-                    Ok(Ok(reply)) => reply
-                        .text
-                        .filter(|text| !text.trim().is_empty())
-                        .ok_or_else(|| "summary model returned no text".to_owned()),
-                    Ok(Err(err)) => Err(err.to_string()),
-                    Err(_) => Err("summary request timed out".to_owned()),
-                }
-            };
-            match summary_result {
-                Ok(summary) => {
-                    inner.append(TaskEvent::ContextCompacted {
-                        version: 1,
-                        compaction_id: Uuid::new_v4().to_string(),
-                        for_run_id: run_id.to_owned(),
-                        covered_seq: range,
-                        summary,
-                        source_detail_refs: detail_refs_in_range(&entries, range),
-                        estimator_id: run_options.context_profile.estimator_id.clone(),
-                        summary_generation: 1,
-                    })?;
-                }
-                Err(reason) => {
-                    inner.append(TaskEvent::ContextCompactionFailed {
-                        for_run_id: run_id.to_owned(),
-                        candidate_seq: range,
-                        reason,
-                        fallback: "reduced_recent_turns".into(),
-                    })?;
-                }
-            }
-        }
-    }
-
-    let entries = inner.replay()?;
-    for keep_turns in (1..=6).rev() {
-        if let Some(messages) =
-            fitting_working_view(inner, &entries, exempt, keep_turns, tools, run_options)?
-        {
-            return Ok(messages);
-        }
-    }
-    render_working_view(inner, &entries, exempt, 1)
-}
-
-fn current_run_uses_detail_get(entries: &[Journaled]) -> bool {
-    let run_start = entries
-        .iter()
-        .rposition(|entry| matches!(entry.event, TaskEvent::RunStarted { .. }))
-        .unwrap_or(0);
-    entries[run_start..].iter().any(|entry| {
-        matches!(
-            &entry.event,
-            TaskEvent::AssistantAction { tool_calls, .. }
-                if tool_calls.iter().any(|call| call.name == DETAIL_GET_TOOL)
-        )
-    })
-}
-
-fn fitting_working_view(
-    inner: &EngineInner,
-    entries: &[Journaled],
-    exempt: &HashSet<(u32, String)>,
-    keep_turns: usize,
-    tools: &[ToolSpec],
-    run_options: &ResolvedRunOptions,
-) -> Result<Option<Vec<Message>>, EngineError> {
-    if let Some(messages) =
-        fitting_working_view_variant(inner, entries, exempt, keep_turns, tools, run_options, true)?
-    {
-        return Ok(Some(messages));
-    }
-
-    // A persisted summary covers optional older history. Recent complete turns
-    // rank ahead of it, so omit the summary before dropping another turn.
-    fitting_working_view_variant(
-        inner,
-        entries,
-        exempt,
-        keep_turns,
-        tools,
-        run_options,
-        false,
-    )
-}
-
-fn fitting_working_view_variant(
-    inner: &EngineInner,
-    entries: &[Journaled],
-    exempt: &HashSet<(u32, String)>,
-    keep_turns: usize,
-    tools: &[ToolSpec],
-    run_options: &ResolvedRunOptions,
-    include_summary: bool,
-) -> Result<Option<Vec<Message>>, EngineError> {
-    let full = render_working_view_with_detail_preview(
-        inner,
-        entries,
-        exempt,
-        keep_turns,
-        MAX_INLINE_BYTES,
-        include_summary,
-    )?;
-    if check_request_budget(inner, &full, tools, run_options).is_ok() {
-        return Ok(Some(full));
-    }
-
-    // Preserve complete tool-call batches and shrink only their DetailBook
-    // previews. A zero-byte preview still carries the durable detail ref.
-    let minimal = render_working_view_with_detail_preview(
-        inner,
-        entries,
-        exempt,
-        keep_turns,
-        0,
-        include_summary,
-    )?;
-    if check_request_budget(inner, &minimal, tools, run_options).is_err() {
-        return Ok(None);
-    }
-
-    let mut best = minimal;
-    let mut low = 0usize;
-    let mut high = MAX_INLINE_BYTES;
-    while low < high {
-        let candidate_limit = low + (high - low).div_ceil(2);
-        let candidate = render_working_view_with_detail_preview(
-            inner,
-            entries,
-            exempt,
-            keep_turns,
-            candidate_limit,
-            include_summary,
-        )?;
-        if check_request_budget(inner, &candidate, tools, run_options).is_ok() {
-            low = candidate_limit;
-            best = candidate;
-        } else {
-            high = candidate_limit - 1;
-        }
-    }
-    Ok(Some(best))
-}
-
-fn estimate_journal_upper(
-    entries: &[Journaled],
-    inner: &EngineInner,
-    tools: &[ToolSpec],
-    safety: u32,
-) -> u64 {
-    let mut bytes = serde_json::to_vec(entries).map_or(u64::MAX / 2, |value| value.len() as u64);
-    bytes = bytes
-        .saturating_add(serde_json::to_vec(tools).map_or(u64::MAX / 2, |value| value.len() as u64));
-    bytes = bytes.saturating_add(inner.config.system_prompt.len() as u64);
-    for entry in entries {
-        match &entry.event {
-            TaskEvent::ToolResulted { detail, .. } => {
-                bytes = bytes.saturating_add(detail.bytes.min(MAX_INLINE_BYTES as u64));
-            }
-            TaskEvent::RunStarted { images, .. } => {
-                bytes = bytes.saturating_add(images.len() as u64 * 4_096);
-            }
-            _ => {}
-        }
-    }
-    bytes
-        .saturating_add(bytes / 10)
-        .saturating_add(u64::from(safety))
-}
-
-struct WorkingViewPlan {
-    selected: Vec<Journaled>,
-    older_range: Option<SeqRange>,
-}
-
-fn working_view_plan(entries: &[Journaled], keep_turns: usize) -> WorkingViewPlan {
-    let mut turn_indexes: Vec<_> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            matches!(entry.event, TaskEvent::TurnStarted { .. }).then_some(index)
-        })
-        .collect();
-
-    // The latest TurnStarted has no AssistantAction yet while its request is
-    // being prepared. It is mandatory context, not one of the completed turns
-    // governed by keep_turns.
-    if turn_indexes.last().is_some_and(|turn_index| {
-        !entries[*turn_index + 1..].iter().any(|entry| {
-            matches!(
-                entry.event,
-                TaskEvent::AssistantAction { .. } | TaskEvent::RunFinished { .. }
-            )
-        })
-    }) {
-        turn_indexes.pop();
-    }
-    if turn_indexes.len() <= keep_turns {
-        return WorkingViewPlan {
-            selected: entries.to_vec(),
-            older_range: None,
-        };
-    }
-    let cutoff = turn_indexes[turn_indexes.len() - keep_turns];
-    let current_run_start = entries[..cutoff]
-        .iter()
-        .rposition(|entry| matches!(entry.event, TaskEvent::RunStarted { .. }));
-    let mut selected = Vec::new();
-    if let Some(index) = current_run_start {
-        selected.push(entries[index].clone());
-    }
-    selected.extend_from_slice(&entries[cutoff..]);
-    WorkingViewPlan {
-        selected,
-        older_range: Some(SeqRange {
-            start: entries.first().map(|entry| entry.seq).unwrap_or(1),
-            end: entries[cutoff].seq.saturating_sub(1),
-        }),
-    }
-}
-
-fn render_working_view(
-    inner: &EngineInner,
-    entries: &[Journaled],
-    exempt: &HashSet<(u32, String)>,
-    keep_turns: usize,
-) -> Result<Vec<Message>, EngineError> {
-    render_working_view_with_detail_preview(
-        inner,
-        entries,
-        exempt,
-        keep_turns,
-        MAX_INLINE_BYTES,
-        true,
-    )
-}
-
-fn render_working_view_with_detail_preview(
-    inner: &EngineInner,
-    entries: &[Journaled],
-    exempt: &HashSet<(u32, String)>,
-    keep_turns: usize,
-    detail_preview_bytes: usize,
-    include_summary: bool,
-) -> Result<Vec<Message>, EngineError> {
-    let plan = working_view_plan(entries, keep_turns);
-    let summary = include_summary
-        .then_some(plan.older_range)
-        .flatten()
-        .and_then(|range| latest_compaction(entries, range.end))
-        .map(|(_, _, summary)| summary.to_owned());
-    let mut messages =
-        hydrate_with_detail_preview(inner, &plan.selected, exempt, detail_preview_bytes)?;
-    if let Some(summary) = summary {
-        let position = usize::from(
-            messages
-                .first()
-                .is_some_and(|message| message.role == "system"),
-        );
-        messages.insert(
-            position,
-            Message::system(format!("Earlier task history summary:\n{summary}")),
-        );
-    }
-    Ok(messages)
-}
-
-fn latest_compaction(entries: &[Journaled], max_end: u64) -> Option<(u64, SeqRange, &str)> {
-    entries
-        .iter()
-        .filter_map(|entry| match &entry.event {
-            TaskEvent::ContextCompacted {
-                version: 1,
-                covered_seq,
-                summary,
-                ..
-            } if covered_seq.start <= covered_seq.end && covered_seq.end <= max_end => {
-                Some((entry.seq, *covered_seq, summary.as_str()))
-            }
-            _ => None,
-        })
-        .max_by_key(|(journal_seq, covered, _)| (covered.end, *journal_seq))
-}
-
-fn detail_refs_in_range(entries: &[Journaled], range: SeqRange) -> Vec<DetailRef> {
-    let mut seen = HashSet::new();
-    let mut refs = Vec::new();
-    for entry in entries
-        .iter()
-        .filter(|entry| entry.seq >= range.start && entry.seq <= range.end)
-    {
-        match &entry.event {
-            TaskEvent::ToolResulted { detail, .. } => {
-                if seen.insert(detail.key.clone()) {
-                    refs.push(detail.clone());
-                }
-            }
-            TaskEvent::RunStarted { images, .. } => {
-                for image in images {
-                    if let ImageSource::Blob { detail, .. } = image {
-                        if seen.insert(detail.key.clone()) {
-                            refs.push(detail.clone());
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    refs
-}
-
-fn check_request_budget(
-    inner: &EngineInner,
-    messages: &[Message],
-    tools: &[ToolSpec],
-    run_options: &ResolvedRunOptions,
-) -> Result<(), Failure> {
-    let profile = &run_options.context_profile;
-    let estimate = inner
-        .model
-        .estimate_request(messages, tools, run_options)
-        .map_err(Failure::from_model)?;
-    let hard = u64::from(profile.effective_context_tokens - profile.reserved_output_tokens);
-    let upper = estimate
-        .estimated_tokens
-        .saturating_add(estimate.uncertainty_tokens)
-        .saturating_add(u64::from(profile.safety_margin_tokens));
-    if upper > hard {
-        let breakdown = request_budget_breakdown(messages, tools);
-        return Err(Failure::context_budget(format!(
-            "request estimate {upper} exceeds hard input budget {hard} (estimator={}; {breakdown})",
-            profile.estimator_id,
-        )));
-    }
-    Ok(())
-}
-
-fn request_budget_breakdown(messages: &[Message], tools: &[ToolSpec]) -> String {
-    let mut bytes = [0u64; 5];
-    let mut counts = [0u64; 5];
-    for message in messages {
-        let index = match message.role.as_str() {
-            "system" => 0,
-            "user" => 1,
-            "assistant" => 2,
-            "tool" => 3,
-            _ => 4,
-        };
-        counts[index] += 1;
-        bytes[index] = bytes[index].saturating_add(
-            serde_json::to_vec(message).map_or(u64::MAX / 2, |value| value.len() as u64),
-        );
-    }
-    let tool_schema_bytes =
-        serde_json::to_vec(tools).map_or(u64::MAX / 2, |value| value.len() as u64);
-    format!(
-        "message_bytes={{system:{},user:{},assistant:{},tool:{},other:{}}}; message_counts={{system:{},user:{},assistant:{},tool:{},other:{}}}; tool_schema_bytes={tool_schema_bytes}; tool_count={}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        counts[0],
-        counts[1],
-        counts[2],
-        counts[3],
-        counts[4],
-        tools.len()
-    )
 }
 
 /// Run one model advancement step, preferring the streaming path when the
@@ -3089,19 +2628,26 @@ fn hydrate_with_detail_preview(
                 }
 
                 let end = batch_end(entries, index + 1);
-                let results =
-                    collect_batch_tool_results(inner, &entries[index + 1..end], *turn_id)?;
+                let results = collect_batch_tool_results(
+                    inner,
+                    &entries[index + 1..end],
+                    *turn_id,
+                    tool_calls,
+                    detail_preview_bytes,
+                )?;
                 let rejected = collect_batch_rejections(&entries[index + 1..end], *turn_id);
                 for call in tool_calls {
                     let key = (*turn_id, call.call_id.clone());
-                    if let Some((detail, content)) = results.get(&key) {
+                    if let Some(result) = results.get(&key) {
                         messages.push(Message::tool(
                             call.call_id.clone(),
                             render_tool_result_with_limit(
-                                content,
-                                detail,
+                                &result.content,
+                                &result.detail,
                                 &call.name,
                                 detail_preview_bytes,
+                                result.is_error,
+                                result.partial.as_ref(),
                             ),
                         ));
                     } else if !exempt.contains(&key) {
@@ -3118,7 +2664,11 @@ fn hydrate_with_detail_preview(
             TaskEvent::ToolResulted {
                 call_id, detail, ..
             } => {
-                let content = lock(&inner.detailbook).get(&detail.key)?;
+                let (content, _) = lock(&inner.detailbook).get_slice_verified(
+                    &detail.key,
+                    0,
+                    detail_preview_bytes,
+                )?;
                 messages.push(Message::tool(
                     call_id.clone(),
                     render_detail_with_limit(&content, detail, detail_preview_bytes),
@@ -3171,25 +2721,49 @@ fn batch_end(entries: &[Journaled], start: usize) -> usize {
 
 type CallKey = (u32, String);
 
+struct BatchToolResult {
+    detail: DetailRef,
+    content: Vec<u8>,
+    is_error: bool,
+    partial: Option<PartialDetail>,
+}
+
 fn collect_batch_tool_results(
     inner: &EngineInner,
     entries: &[Journaled],
     turn_id: u32,
-) -> Result<HashMap<CallKey, (DetailRef, Vec<u8>)>, EngineError> {
+    calls: &[crate::model::ToolCall],
+    preview_bytes: usize,
+) -> Result<HashMap<CallKey, BatchToolResult>, EngineError> {
     let mut results = HashMap::new();
     for entry in entries {
         if let TaskEvent::ToolResulted {
             turn_id: result_turn,
             call_id,
             detail,
-            ..
+            is_error,
+            partial,
         } = &entry.event
         {
             if *result_turn == turn_id {
-                let content = lock(&inner.detailbook).get(&detail.key)?;
+                let content = if calls
+                    .iter()
+                    .any(|call| call.call_id == *call_id && call.name == DETAIL_GET_TOOL)
+                {
+                    lock(&inner.detailbook).get(&detail.key)?
+                } else {
+                    lock(&inner.detailbook)
+                        .get_slice_verified(&detail.key, 0, preview_bytes)?
+                        .0
+                };
                 results
                     .entry((turn_id, call_id.clone()))
-                    .or_insert_with(|| (detail.clone(), content));
+                    .or_insert_with(|| BatchToolResult {
+                        detail: detail.clone(),
+                        content,
+                        is_error: *is_error,
+                        partial: partial.clone(),
+                    });
             }
         }
     }
@@ -3227,6 +2801,8 @@ fn render_tool_result_with_limit(
     detail: &DetailRef,
     tool_name: &str,
     limit: usize,
+    is_error: bool,
+    partial: Option<&PartialDetail>,
 ) -> String {
     if tool_name == DETAIL_GET_TOOL {
         // A detail page already carries the original DetailRef and an explicit
@@ -3234,14 +2810,24 @@ fn render_tool_result_with_limit(
         // a nested paging target that can never advance through the source.
         return String::from_utf8_lossy(content).into_owned();
     }
-    render_detail_with_limit(content, detail, limit)
+    let mut rendered = render_detail_with_limit(content, detail, limit);
+    if detail.bytes > limit as u64 {
+        rendered.push_str(if is_error { "\n[error]" } else { "\n[ok]" });
+    }
+    if let Some(partial) = partial {
+        rendered.push_str(&format!(
+            "\n[partial result: retained_bytes={}, original_bytes={:?}; {}]",
+            partial.retained_bytes, partial.original_bytes, partial.reason
+        ));
+    }
+    rendered
 }
 
 fn render_detail_with_limit(content: &[u8], detail: &DetailRef, limit: usize) -> String {
-    if content.len() <= limit {
+    if detail.bytes <= limit as u64 && content.len() as u64 == detail.bytes {
         return String::from_utf8_lossy(content).into_owned();
     }
-    let preview = String::from_utf8_lossy(&content[..limit]);
+    let preview = String::from_utf8_lossy(&content[..limit.min(content.len())]);
     format!(
         "{preview}\n\n[truncated: full result is {} bytes in DetailBook; key={}; kind={:?}]",
         detail.bytes, detail.key, detail.kind
@@ -4388,7 +3974,7 @@ mod tests {
     }
 
     #[test]
-    fn working_view_omits_optional_summary_before_dropping_recent_turns() {
+    fn working_view_bounds_summary_before_dropping_recent_turns() {
         let dir = tempdir().unwrap();
         let engine = test_engine(dir.path());
         let mut options = engine
@@ -4443,11 +4029,11 @@ mod tests {
         let messages =
             fitting_working_view(&engine.inner, &entries, &HashSet::new(), 6, &[], &options)
                 .unwrap()
-                .expect("recent turns fit after omitting an optional older summary");
-        assert!(!messages.iter().any(|message| {
-            message
-                .text_content()
-                .is_some_and(|text| text.starts_with("Earlier task history summary:"))
+                .expect("recent turns fit with a bounded older summary");
+        assert!(messages.iter().any(|message| {
+            message.text_content().is_some_and(|text| {
+                text.starts_with("Earlier task history summary:") && text.contains("TaskLine 1..5")
+            })
         }));
         let answers: Vec<_> = messages
             .iter()

@@ -76,7 +76,7 @@ estimated_upper   = estimated_tokens + uncertainty_tokens + safety_margin_tokens
 - `estimated_upper >= soft_trigger` 时启动压缩规划；70% 是触发线，不是允许超发的硬线。
 - 任意 model request（正常推进、stream retry、摘要请求）发送前都必须满足 `estimated_upper <= hard_input_budget`。
 - profile 非法、输出预留不小于窗口、或 mandatory 内容本身超出 hard budget，运行以新增 machine reason `context_budget_exceeded` 明确失败；不能把 provider 的 `context_length_exceeded` 冒充 core 预算错误。
-- 最近 6 个完整 turn 是高优先保留项，不是突破 hard budget 的豁免。若 mandatory + 6 turns 超限，先按从旧到新的顺序减少可选 turn；mandatory 自身超限则失败。
+- 最近 6 个完整 turn 是高优先保留项，不是突破 hard budget 的豁免。若 mandatory + 6 turns 超限，先收敛工具结果预览，再按从旧到新的顺序减少可选 turn，允许减到 **0**；新 run 不必携带上一 run 的 goal 或 assistant 调用参数。当前 goal、steering、open turn 与 pending batch 始终保留，mandatory 自身超限则明确提示检查 context profile、system、工具定义和当前输入配置。
 
 ## 4. 统一 Working View renderer
 
@@ -120,7 +120,7 @@ ContextCompactionFailed {
     for_run_id: String,
     candidate_seq: { start: u64, end: u64 },
     reason: String,
-    fallback: "existing_summary" | "reduced_recent_turns" | "none",
+    fallback: "existing_summary" | "reduced_recent_turns" | "bounded_journal_facts" | "none",
 }
 ```
 
@@ -130,7 +130,9 @@ ContextCompactionFailed {
 
 ### 5.1 防止摘要无限失真
 
-后续摘要不能只把旧 summary 当唯一事实源。每条记录必须指回原始 `covered_seq` 和 detail refs。P0 的摘要构建最多两级：按闭合 turn 把**原始 journal 文本 + 有界 detail preview/ref**分块生成 leaf，再做一次 reducer；下一次扩大覆盖范围时从原始事实重新构建，不把已持久化 summary 继续滚动总结。若两级请求仍放不进摘要预算，就缩小本次 covered range 或明确失败，不继续增加 summary-of-summary 深度。
+后续摘要不能只把旧 summary 当唯一事实源。每条记录必须指回原始 `covered_seq` 和 detail refs。摘要构建最多两级：把闭合范围的**原始 journal 事实 + 128-byte detail preview/ref**拆为经过完整请求估算的 leaf，最多 16 个；多个 leaf 最后只做一次 reducer。单条 assistant 参数超大时也按 UTF-8 边界拆为 source fragments，不能把整条超限源直接发给模型。每个 leaf/reducer 回复限 1,024 UTF-8 bytes，空回复、超长回复、tool calls、超时和 provider 错误都进入降级。reducer 本身仍经过 hard budget 检查，放不下时不继续递归。下一次扩大覆盖范围时从原始事实重新构建，不把已持久化 summary 继续滚动总结。
+
+摘要源不携带 RequestSnapshot、重复 tool schemas、冻结 run options、usage 或此前 summary。每次减少保留轮次都按该窗口重新选择闭合范围，避免按六轮计算的摘要范围与实际丢弃范围错位。
 
 这比滚动摘要更耗 IO/请求，但事实来源稳定、可测试，也不需要先造通用检索框架。BM25/向量召回后置。
 
@@ -155,7 +157,9 @@ ContextCompactionFailed {
 ## 7. 压缩失败与降级
 
 - 摘要请求超时/provider 失败/解析失败时先 append `ContextCompactionFailed`，原日志保持可用。
-- 若已有有效 persisted summary，可继续用它；否则 renderer 可减少“最近 6 turn”中的最老可选 turn，生成一个更小但仍包含全部 mandatory 状态的合法 view，并在 failure 记录中写 `reduced_recent_turns`。
+- 摘要失败时记录 `bounded_journal_facts`，从原始 journal 提取带 seq、调用 ID、成功／错误状态、partial、dispatch 状态和 DetailRef 的事实摘录；摘录按每条 512 bytes、整体 4,096 bytes 保留首尾并明确标注省略，随后持久化为注明 `Summary unavailable` 的 ContextCompacted。原始参数和完整结果仍在 TaskLine / DetailBook，降级不编造结果。
+- renderer 先尝试完整摘要，再按 1,024 / 512 / 128 bytes 保留首尾并重新计量；缩短摘要仍保留来源 seq 和禁止重复已完成操作的提示。已闭合旧轮次可全部压缩，当前输入和 pending batch 不参与删减。普通工具预览截短后带 `[ok]` / `[error]`，partial 元数据也继续可见。
+- detail_get 的完整页带原始来源和 offset，保持原子性。若可选摘要挤占当前分页配对或错误指引，可省略摘要来保留最近完整分页协议。所有候选都失败时只返回零预览的 mandatory 视图供最终预算检查，不再恢复完整预览。
 - 不得丢 system、当前 goal、当前 open turn、未完成 batch、pending call/审批/结果语义。无法在 hard budget 内保留这些内容时以 `context_budget_exceeded` 结束，不发送非法请求。
 - provider 拒绝正常请求仍按现有 provider 错误映射；core 不因 context error 自动删参数、删工具调用或重复执行副作用。
 
@@ -211,3 +215,11 @@ review 放行后按两个提交推进：
 2. `feat(cabi): add readiness wait`：只追加 wait 符号/常量、notifier 与 C consumer/竞态测试；不夹带 compaction 行为变化。
 
 两项都必须保持既有 27 个符号签名和 poll 行为；任何新增符号只追加。每项分别通过相关 library/acceptance、ABI manifest、真实 C consumer、clippy `-D warnings`、format 和 `git diff --check`。
+
+## 11. 2026-11-19 Desktop 连续会话修复
+
+上下文规划、摘要和预算检查集中在 `src/engine/context.rs`，推进与副作用执行仍由 `engine.rs` 的原入口负责。普通工具结果在 materialize 时流式校验后只读取所需 preview，不为二分预算反复把整份 blob 装入内存。compatibility profile（8,192 / 1,024 / safety 256）与估算器均未调整，C ABI 无变化。
+
+`tests/context_management_acceptance.rs` 使用本地 fake provider 覆盖大结果后继续回答、连续任务后改文字颜色、长会话压缩与 reload、摘要失败／超长回复降级、失败后“你好”、工具配对和成功写操作不重执行；fake provider 对每次推进和内部摘要请求检查完整估算上界。另覆盖超大摘要源的多 leaf + 单 reducer。
+
+真实 Desktop 日志通过同文件的 ignored fixture 验证：设置 `MAKO_CONTEXT_REPRO_ROOT` 为 Desktop 的 `agent-task` 目录，运行 `cargo test --locked --test context_management_acceptance desktop_real_failure_journals_resume_locally_without_executing_tools -- --ignored`。测试只读两份原 TaskMemo，在临时目录中恢复失败前状态，采用原 system、tool schemas 和冻结 run profile，替换为本地 provider；断言恢复到下一次模型回答且工具执行次数为零。私人日志与原文不进入仓库。

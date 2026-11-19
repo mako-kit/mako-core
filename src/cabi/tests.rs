@@ -729,7 +729,7 @@ fn host_tool_cabi_http_round_trip_preserves_multiple_results_and_errors() {
 }
 
 #[test]
-fn host_tool_cabi_compaction_omits_oversized_summary_before_recent_protocol() {
+fn host_tool_cabi_compaction_bounds_fallback_before_recent_protocol() {
     let stream_body = |chunk: Value| format!("data: {chunk}\n\ndata: [DONE]\n\n");
     let mut responses = Vec::new();
     for index in 1..=7 {
@@ -853,10 +853,12 @@ fn host_tool_cabi_compaction_omits_oversized_summary_before_recent_protocol() {
     let final_request: Value = serde_json::from_str(&captured[8].body).unwrap();
     assert_eq!(final_request["stream"], true);
     let messages = final_request["messages"].as_array().unwrap();
-    assert!(!messages.iter().any(|message| {
-        message["content"]
-            .as_str()
-            .is_some_and(|content| content.starts_with("Earlier task history summary:"))
+    assert!(messages.iter().any(|message| {
+        message["content"].as_str().is_some_and(|content| {
+            content.starts_with("Earlier task history summary:")
+                && content.contains("Summary unavailable")
+                && content.contains("TaskLine")
+        })
     }));
     let assistant_calls: Vec<_> = messages
         .iter()
