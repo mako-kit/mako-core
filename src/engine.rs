@@ -2387,6 +2387,14 @@ async fn execute_batch(
     emitter: &mut EventEmitter,
     approved_tools: &mut HashSet<String>,
 ) -> Result<BatchOutcome, EngineError> {
+    let entries = inner.replay()?;
+    let detail_get_calls = assistant_tool_call_count(&entries, batch.turn_id, DETAIL_GET_TOOL).max(
+        batch
+            .pending
+            .iter()
+            .filter(|call| call.name == DETAIL_GET_TOOL)
+            .count(),
+    );
     for call in &batch.pending {
         inner.ensure_healthy()?;
         if inbox.take_cancelled() {
@@ -2411,12 +2419,19 @@ async fn execute_batch(
                     idempotent: true,
                 })?;
             }
-            let output = execute_detail_get_for_call(
-                inner,
-                &emitter.run_id(),
-                Some(&call.call_id),
-                &call.args,
-            );
+            // A parallel page batch can exceed the fixed request overhead even
+            // at one byte per page. Keep every tool result protocol-valid and
+            // compact so the model can retry the reads sequentially.
+            let output = if detail_get_calls > 1 {
+                parallel_detail_get_error()
+            } else {
+                execute_detail_get_for_call(
+                    inner,
+                    &emitter.run_id(),
+                    Some(&call.call_id),
+                    &call.args,
+                )
+            };
             record_tool_output(inner, batch, call, output, messages, emitter)?;
             continue;
         }
@@ -2587,7 +2602,8 @@ fn detail_get_spec() -> ToolSpec {
     ToolSpec {
         name: DETAIL_GET_TOOL.into(),
         description:
-            "Read DetailBook bytes (limit <=49152); run cap 25%, exhaustion non-retryable.".into(),
+            "Read DetailBook; one call/turn; limit<=49152; 25% cap; exhaustion non-retryable."
+                .into(),
         parameters: serde_json::json!({
             "type": "object",
             "required": ["key", "offset", "limit"],
@@ -2599,6 +2615,16 @@ fn detail_get_spec() -> ToolSpec {
         }),
         idempotent: true,
     }
+}
+
+fn parallel_detail_get_error() -> ToolOutput {
+    let mut output = ToolOutput::error(
+        DetailKind::ToolError,
+        r#"{"error":"parallel_detail_get","next":"request one detail_get"}"#,
+    );
+    output.summary =
+        "parallel detail_get batch rejected; request one detail_get call per turn".into();
+    output
 }
 
 #[cfg(test)]
@@ -3274,6 +3300,26 @@ fn pending_call_keys(entries: &[Journaled]) -> HashSet<(u32, String)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn assistant_tool_call_count(entries: &[Journaled], turn_id: u32, tool_name: &str) -> usize {
+    entries
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.event {
+            TaskEvent::AssistantAction {
+                turn_id: event_turn,
+                tool_calls,
+                ..
+            } if *event_turn == turn_id => Some(
+                tool_calls
+                    .iter()
+                    .filter(|call| call.name == tool_name)
+                    .count(),
+            ),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 fn latest_run_id(entries: &[Journaled]) -> Option<String> {
@@ -4700,6 +4746,7 @@ mod tests {
 
         let description = detail_get_spec().description;
         assert!(description.contains("25%"));
+        assert!(description.contains("one call/turn"));
         assert!(description.contains("non-retryable"));
     }
 
@@ -4828,6 +4875,220 @@ mod tests {
         assert_eq!(value["text"], source);
     }
 
+    #[tokio::test]
+    async fn parallel_detail_get_batch_returns_compact_guidance_that_fits_next_request() {
+        let dir = tempdir().unwrap();
+        let mut config = EngineConfig::new(dir.path());
+        let system_overhead = serde_json::to_vec(&Message::system("")).unwrap().len();
+        config.system_prompt = "s".repeat(320 - system_overhead);
+        let engine = Engine::new(config, Arc::new(TextModel), ToolRegistry::new()).unwrap();
+        let manifest = |description: String| {
+            serde_json::json!({
+                "schema_version": 1,
+                "provider": "mako-tools",
+                "tools": [{
+                    "name": "test__read",
+                    "description": description,
+                    "input_schema": {"type": "object"},
+                    "effect": "read_only",
+                    "timeout_ms": 1_000
+                }]
+            })
+            .to_string()
+        };
+        let base_tools = parse_manifest(&manifest("d".into()), engine.inner.host_tools.clone())
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.spec().clone())
+            .chain(std::iter::once(detail_get_spec()))
+            .collect::<Vec<_>>();
+        let base_bytes = serde_json::to_vec(&base_tools).unwrap().len();
+        let description_bytes = 1 + 4_668 - base_bytes;
+        engine
+            .register_host_tools(&manifest("d".repeat(description_bytes)))
+            .unwrap();
+        let tools = engine.inner.tool_specs();
+        assert_eq!(serde_json::to_vec(&tools).unwrap().len(), 4_668);
+
+        let options = engine
+            .inner
+            .resolve_run_options(&RunOptions::default())
+            .unwrap();
+        let user_overhead = serde_json::to_vec(&Message::user("")).unwrap().len();
+        engine
+            .inner
+            .append(TaskEvent::RunStarted {
+                run_id: "run".into(),
+                goal: "u".repeat(355 - user_overhead),
+                images: Vec::new(),
+                run_number: 1,
+                run_options: Some(options.clone()),
+            })
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 1 })
+            .unwrap();
+        let source_calls = vec![
+            crate::model::ToolCall::new("source-a", "test__read", serde_json::json!({})),
+            crate::model::ToolCall::new("source-b", "test__read", serde_json::json!({})),
+        ];
+        engine
+            .inner
+            .append(TaskEvent::AssistantAction {
+                turn_id: 1,
+                text: None,
+                tool_calls: source_calls.clone(),
+            })
+            .unwrap();
+        let source_a = engine
+            .inner
+            .put_detail(DetailKind::Generic, &vec![b'a'; 351])
+            .unwrap();
+        let source_b = engine
+            .inner
+            .put_detail(DetailKind::Generic, &vec![b'b'; 666])
+            .unwrap();
+        for (call, detail) in source_calls.iter().zip([&source_a, &source_b]) {
+            engine
+                .inner
+                .append(TaskEvent::ToolResulted {
+                    turn_id: 1,
+                    call_id: call.call_id.clone(),
+                    detail: detail.clone(),
+                    is_error: false,
+                    partial: None,
+                })
+                .unwrap();
+        }
+
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 2 })
+            .unwrap();
+        let calls = vec![
+            crate::model::ToolCall::new(
+                "call_a1529933771f41329fd65796",
+                DETAIL_GET_TOOL,
+                serde_json::json!({"key": source_a.key, "offset": 0, "limit": 49_152}),
+            ),
+            crate::model::ToolCall::new(
+                "call_a38fb8986c3042b6ba8dc02e",
+                DETAIL_GET_TOOL,
+                serde_json::json!({"key": source_b.key, "offset": 0, "limit": 49_152}),
+            ),
+        ];
+        assert_eq!(
+            serde_json::to_vec(&Message::assistant(None, calls.clone()))
+                .unwrap()
+                .len(),
+            414
+        );
+        engine
+            .inner
+            .append(TaskEvent::AssistantAction {
+                turn_id: 2,
+                text: None,
+                tool_calls: calls.clone(),
+            })
+            .unwrap();
+
+        let batch = Batch {
+            turn_id: 2,
+            text: None,
+            calls_empty: false,
+            pending: calls,
+        };
+        let mut messages = Vec::new();
+        let (_control_tx, control_rx) = mpsc::unbounded_channel();
+        let mut inbox = ControlInbox::new(control_rx);
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut emitter = EventEmitter::new("run".into(), event_tx);
+        assert!(matches!(
+            execute_batch(
+                &engine.inner,
+                &batch,
+                &mut messages,
+                &mut inbox,
+                &mut emitter,
+                &mut HashSet::new(),
+            )
+            .await
+            .unwrap(),
+            BatchOutcome::Continue
+        ));
+        assert_eq!(
+            lock(&engine.inner.detail_page_in)
+                .get("run")
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+
+        let entries = engine.inner.replay().unwrap();
+        let results = entries
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                TaskEvent::ToolResulted {
+                    turn_id: 2,
+                    detail,
+                    is_error: true,
+                    ..
+                } => Some(detail),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 2);
+        for detail in results {
+            let content = lock(&engine.inner.detailbook).get(&detail.key).unwrap();
+            assert_eq!(content.len(), 63);
+            let value: Value = serde_json::from_slice(&content).unwrap();
+            assert_eq!(value["error"], "parallel_detail_get");
+            assert_eq!(value["next"], "request one detail_get");
+        }
+
+        engine
+            .inner
+            .append(TaskEvent::TurnStarted { turn_id: 3 })
+            .unwrap();
+        let messages = prepare_working_view(
+            &engine.inner,
+            &emitter,
+            "run",
+            3,
+            &HashSet::new(),
+            &tools,
+            &options,
+        )
+        .await
+        .unwrap();
+        assert!(check_request_budget(&engine.inner, &messages, &tools, &options).is_ok());
+        let estimate = engine
+            .inner
+            .model
+            .estimate_request(&messages, &tools, &options)
+            .unwrap();
+        let upper = estimate
+            .estimated_tokens
+            .saturating_add(estimate.uncertainty_tokens)
+            .saturating_add(u64::from(options.context_profile.safety_margin_tokens));
+        let hard = u64::from(
+            options.context_profile.effective_context_tokens
+                - options.context_profile.reserved_output_tokens,
+        );
+        assert!(
+            hard.saturating_sub(upper) >= 32,
+            "parallel detail recovery must retain budget headroom: upper={upper}, hard={hard}"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == "tool")
+                .count(),
+            2
+        );
+    }
+
     #[test]
     fn detail_get_splits_pages_to_fit_desktop_sized_fixed_overhead_and_allows_save() {
         let dir = tempdir().unwrap();
@@ -4856,12 +5117,12 @@ mod tests {
             .chain(std::iter::once(detail_get_spec()))
             .collect::<Vec<_>>();
         let base_bytes = serde_json::to_vec(&base_tools).unwrap().len();
-        let description_bytes = 1 + 4_665 - base_bytes;
+        let description_bytes = 1 + 4_668 - base_bytes;
         engine
             .register_host_tools(&manifest("d".repeat(description_bytes)))
             .unwrap();
         let tools = engine.inner.tool_specs();
-        assert_eq!(serde_json::to_vec(&tools).unwrap().len(), 4_665);
+        assert_eq!(serde_json::to_vec(&tools).unwrap().len(), 4_668);
 
         let options = engine
             .inner
