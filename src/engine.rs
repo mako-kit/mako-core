@@ -4898,6 +4898,16 @@ mod tests {
             .unwrap();
         engine
             .inner
+            .append(TaskEvent::ToolExecutionStarted {
+                turn_id: 1,
+                call_id: "call-source".into(),
+                operation_id: "source-operation".into(),
+                effect: crate::tools::ToolEffect::SideEffect,
+                idempotent: false,
+            })
+            .unwrap();
+        engine
+            .inner
             .append(TaskEvent::ToolResulted {
                 turn_id: 1,
                 call_id: "call-source".into(),
@@ -5018,6 +5028,16 @@ mod tests {
         let save_detail = engine
             .inner
             .put_detail(DetailKind::Generic, br#"{"saved":true}"#)
+            .unwrap();
+        engine
+            .inner
+            .append(TaskEvent::ToolExecutionStarted {
+                turn_id,
+                call_id: "call-save".into(),
+                operation_id: "save-operation".into(),
+                effect: crate::tools::ToolEffect::SideEffect,
+                idempotent: false,
+            })
             .unwrap();
         engine
             .inner

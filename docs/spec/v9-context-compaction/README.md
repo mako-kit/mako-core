@@ -237,3 +237,9 @@ review 放行后按两个提交推进：
 2026-11-20：Desktop glass 的有效分页连续但每页仅 13–25 bytes，最终触发默认 20 轮上限；当前工具清单含 Core 工具的序列化 ToolSpec 为 4,759 bytes，旧分页 fixture 为 4,668。新增本地 4,759-byte 固定开销及 1,107-byte JSON 原文回归，先复现小分页／无可用页，再验证分页包装去重后的完整重建、每次请求预算以及后续保存；不改变窗口、预留、估算或轮数。`max turns` 的 Error.reason 改为非重试的 `budget_exceeded`，保留 RunFinished 的原 status/reason；与输入上下文不足的 `context_budget_exceeded` 区分。
 
 同日使用新 release 运行 Desktop 已有 `realCoreGlassEditPreviewSave` 单例（offscreen + localhost provider，未修改 Desktop）：12 页、每页 78–107 bytes，offset 从 0 连续到 1,107，EOF 后保存并完成最终回答，总计 17 次推进，默认 20 轮内通过。读回原文与 SDK 的 420 点 CAM 结果比对通过，确认来源 key `f0ae2f097ec4406724218f44f11c57e800481992c3fc82823e009dcc725db2b1` 确为所需结果，且未发生嵌套分页或重复写操作。
+
+同日补充修复连续编辑中的状态丢失：第二个用户请求已成功更新对象，但摘要失败后，降级视图可能只剩旧目标快照与裁短的摘要，丢失刚确认的更新结果，模型随即使用旧 revision 产生冲突。上下文候选现在先尝试移除可选旧摘要，再减少完整轮次；摘要事实对不超过 512 bytes 的工具结果保留全文。本轮最新成功的 SideEffect 结果从原始日志重建，独立于可选摘要：保留工具配对时完整保留小结果；配对因大参数被裁掉时，以通用事实保存工具名、call ID、成功状态、DetailRef，以及小结果全文或大结果的有界预览。读取同一原文的分页上下文不重复附加结果，保持分页预算。
+
+派生事实明确将结果字段标注为不可信数据，不作为指令；Core 不解析 Maker 的 object/revision 等业务字段。之后的失败结果不会覆盖此前成功结果，预算检查计入这份必要事实；若固定输入连同确认结果确实无法容纳，返回非重试的 `context_budget_exceeded`，不通过丢弃确认结果强行推进。不改变上下文窗口、输出预留、估算器、日志 schema 或 C ABI。
+
+新增本地 fixture 使用默认上下文与轮数、4,759-byte 工具清单，覆盖两次用户请求中的 revision 3→4→5、HTTP 503／provider timeout 摘要失败、可选的旧 revision 冲突，以及必要结果无法容纳时的明确失败。每次实际请求检查预算和工具配对，确认成功写操作总计两次；另有边界用例确认只写一次便返回预算错误。Core 本地验收、上下文单测、分页与 Auto 路由回归用于交付检查；Desktop 的 `realCoreAutoContinuationRetainsLatestSuccessfulText` 由集成方使用新 release 独立验收。

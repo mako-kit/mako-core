@@ -212,6 +212,201 @@ fn call(id: &str, name: &str, args: Value) -> ModelReply {
     ModelReply::calls(vec![ToolCall::new(id, name, args)])
 }
 
+struct RevisionTool {
+    spec: ToolSpec,
+    state: Arc<Mutex<(u64, usize)>>,
+    calls: Arc<Mutex<Vec<u64>>>,
+}
+
+#[async_trait]
+impl Tool for RevisionTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::SideEffect
+    }
+    async fn execute(&self, args: Value) -> Result<ToolOutput, ToolError> {
+        let expected = args["expected_revision"].as_u64().unwrap();
+        self.calls.lock().unwrap().push(expected);
+        let mut state = self.state.lock().unwrap();
+        if expected != state.0 {
+            return Ok(ToolOutput::error(
+                DetailKind::ToolError,
+                json!({"error":"revision_conflict","current_revision":state.0}).to_string(),
+            ));
+        }
+        state.0 += 1;
+        state.1 += 1;
+        Ok(ToolOutput::success(DetailKind::Generic,
+            json!({"metadata":"m".repeat(140),"object_id":"stable-42","revision":state.0,"text":"updated"}).to_string().into_bytes(), "applied"))
+    }
+}
+
+fn revision_registry(state: Arc<Mutex<(u64, usize)>>, calls: Arc<Mutex<Vec<u64>>>) -> ToolRegistry {
+    let mut spec = ToolSpec {
+        name: "project.apply".into(),
+        description: String::new(),
+        parameters: json!({"type":"object"}),
+        idempotent: false,
+    };
+    // Desktop ToolSpec snapshot including the Core detail_get contribution.
+    spec.description =
+        "d".repeat(4_759 - 310 - serde_json::to_vec(&vec![spec.clone()]).unwrap().len());
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(RevisionTool { spec, state, calls })
+        .unwrap();
+    registry
+}
+
+#[tokio::test]
+async fn a_second_user_edit_keeps_its_confirmed_revision_when_summary_fails() {
+    for mode in [SummaryMode::Http, SummaryMode::ProviderTimeout] {
+        for conflict in [false, true] {
+            let dir = tempdir().unwrap();
+            let state = Arc::new(Mutex::new((3, 0)));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let registry = revision_registry(state.clone(), calls.clone());
+            let mut replies = vec![
+                Ok(call(
+                    "created",
+                    "project.apply",
+                    json!({"expected_revision":3,"text":"a".repeat(1800)}),
+                )),
+                Ok(ModelReply::text("created")),
+                Ok(call(
+                    "updated",
+                    "project.apply",
+                    json!({"expected_revision":4,"object_id":"stable-42","text":"updated"}),
+                )),
+            ];
+            if conflict {
+                replies.push(Ok(call(
+                    "conflict",
+                    "project.apply",
+                    json!({"expected_revision":4,"object_id":"stable-42"}),
+                )));
+            }
+            replies.push(Ok(ModelReply::text("updated")));
+            let model = LocalModel::new(replies, mode);
+            let mut config = EngineConfig::new(dir.path());
+            config.system_prompt = "s".repeat(270);
+            let engine = Engine::new_with_policy(
+                config,
+                model.clone(),
+                registry,
+                Arc::new(SimpleToolPolicy::new(Vec::new(), ApprovalMode::FullAccess)),
+            )
+            .unwrap();
+            assert_eq!(
+                terminal(engine.submit("create first object".into()).await.unwrap())
+                    .await
+                    .0,
+                RunStatus::Done
+            );
+            let goal = format!(
+                "update stable-42; maker_context revision=4; {}",
+                " ".repeat(400)
+            );
+            assert_eq!(
+                terminal(engine.continue_task(goal.clone()).await.unwrap())
+                    .await
+                    .0,
+                RunStatus::Done
+            );
+            assert_eq!(*state.lock().unwrap(), (5, 2));
+            assert_eq!(
+                *calls.lock().unwrap(),
+                if conflict { vec![3, 4, 4] } else { vec![3, 4] }
+            );
+            {
+                let advances = model.advances.lock().unwrap();
+                for messages in &advances[3..] {
+                    assert_eq!(
+                        messages
+                            .iter()
+                            .filter(
+                                |m| m.role == "user" && m.text_content().as_deref() == Some(&goal)
+                            )
+                            .count(),
+                        1
+                    );
+                    assert!(
+                        messages
+                            .iter()
+                            .filter(|m| m.role == "user"
+                                && m.text_content().as_deref() == Some("create first object"))
+                            .count()
+                            <= 1
+                    );
+                    assert!(
+                        messages.iter().any(|m| m
+                            .text_content()
+                            .is_some_and(|text| text.contains("\"revision\":5")
+                                && text.contains("stable-42"))),
+                        "latest confirmed revision missing after failed compaction"
+                    );
+                }
+            }
+            let memo = engine.export(None).await.unwrap();
+            let second_start = memo
+                .payload
+                .taskline
+                .iter()
+                .rposition(|e| matches!(e.event, TaskEvent::RunStarted { .. }))
+                .unwrap();
+            assert!(memo.payload.taskline[second_start..]
+                .iter()
+                .any(|e| matches!(e.event, TaskEvent::ContextCompactionFailed { .. })));
+            for entry in &memo.payload.taskline {
+                if let TaskEvent::RequestSnapshot { tools, .. } = &entry.event {
+                    assert_eq!(serde_json::to_vec(tools).unwrap().len(), 4_759);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_write_is_not_discarded_to_force_another_request_under_budget() {
+    let dir = tempdir().unwrap();
+    let state = Arc::new(Mutex::new((4, 0)));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let model = LocalModel::new(
+        vec![Ok(call(
+            "updated",
+            "project.apply",
+            json!({"expected_revision":4,"object_id":"stable-42","text":"updated"}),
+        ))],
+        SummaryMode::Http,
+    );
+    let mut config = EngineConfig::new(dir.path());
+    config.system_prompt = "s".repeat(270);
+    let engine = Engine::new_with_policy(
+        config,
+        model.clone(),
+        revision_registry(state.clone(), calls.clone()),
+        Arc::new(SimpleToolPolicy::new(Vec::new(), ApprovalMode::FullAccess)),
+    )
+    .unwrap();
+    let (handle, mut events) = engine.submit("u".repeat(800)).await.unwrap();
+    let mut failure = None;
+    while let Some(envelope) = events.recv().await {
+        if let Event::Error {
+            reason, retryable, ..
+        } = envelope.event
+        {
+            failure = Some((reason, retryable));
+        }
+    }
+    assert_eq!(failure, Some((ErrorReason::ContextBudgetExceeded, false)));
+    assert_eq!(handle.status(), RunStatus::Failed);
+    assert_eq!(*state.lock().unwrap(), (5, 1));
+    assert_eq!(*calls.lock().unwrap(), vec![4]);
+    assert_eq!(model.advances.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn four_large_results_continue_with_traceable_originals_and_complete_protocol() {
     let dir = tempdir().unwrap();
