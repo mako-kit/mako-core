@@ -60,6 +60,20 @@ pub(super) async fn prepare_working_view(
     run_options: &ResolvedRunOptions,
 ) -> Result<Vec<Message>, EngineError> {
     let entries = inner.replay()?;
+    // Preparation is recreated for each advancement/candidate, but a failed
+    // optional summary must not restart a ten-second wait on every tool turn.
+    // Derive the decision from durable, run-scoped facts so resume shares it;
+    // a new user run remains free to try summarizing again.
+    if step.summary_failure.is_none() {
+        step.summary_failure = entries.iter().find_map(|entry| match &entry.event {
+            TaskEvent::ContextCompactionFailed {
+                for_run_id, reason, ..
+            } if for_run_id == step.run_id => Some(format!(
+                "summary fallback reused after earlier failure in this run: {reason}"
+            )),
+            _ => None,
+        });
+    }
     let profile = &run_options.context_profile;
     let hard = u64::from(profile.effective_context_tokens - profile.reserved_output_tokens);
     let soft = (u64::from(profile.effective_context_tokens) * 70 / 100).min(hard);

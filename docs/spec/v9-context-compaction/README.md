@@ -158,7 +158,7 @@ ContextCompactionFailed {
 
 ## 7. 压缩失败与降级
 
-- 每次 working view 准备共用一个可选摘要 deadline：`min(model_timeout, 10 秒)`，从准备开始计时，所有 leaf、reducer 和缩减窗口后的重新选择都消耗同一余额。到期即使用确定性事实摘录；本次准备首次摘要失败后不再次请求摘要 provider。该时限不缩短正常推进请求的独立 model timeout，也不改变请求 token 预算。
+- 每次 working view 准备共用一个可选摘要 deadline：`min(model_timeout, 10 秒)`，从准备开始计时，所有 leaf、reducer 和缩减窗口后的重新选择都消耗同一余额。到期即使用确定性事实摘录；首次摘要失败后，同一 run 的后续准备、候选切换与恢复均复用降级决定，不再次请求摘要 provider，新用户 run 可以重试。该时限不缩短正常推进请求的独立 model timeout，也不改变请求 token 预算。
 - 摘要请求复用正常模型调用的 control inbox，及时响应取消并保留收到的 steering/decision。取消会结束对应 usage attempt（Cancelled），随后退出 run，不写摘要失败／降级记录，也不派发下一推进请求；Core deadline 结束的 attempt 标为 TimedOut，不遗留 InProgress。
 - `ContextCompactionFailed.reason` 区分 HTTP、provider timeout、Core deadline、协议／回复形状、transport 失败，记录结构化 status/reason/retryable（有错误时）及 elapsed_ms/deadline_ms。不得记录 provider body、URL、transport 原始错误或凭证；旧记录只有 `summary provider failed` 时，无法追溯其原始分类。
 - 摘要请求超时/provider 失败/解析失败时先 append `ContextCompactionFailed`，原日志保持可用。
@@ -249,3 +249,24 @@ review 放行后按两个提交推进：
 同一 Core fixture 覆盖 193／318／478／503B 小结果全文和 629／789B 大结果回退，每个场景确认后续模型回答成功、每次请求预算与协议配对合规、只执行一次写入。固定 128B 预览时，629B 场景先复现 7,243 > 7,168；改为预算内预览后继续。额外用 Desktop 现有 localhost/offscreen 用例定向检查桌／盒两轮编辑、ink 源与 PNG、连续文字状态保留、Auto 写后切换和玻璃分页；不修改 Desktop 源码或 bundle，不调用真实网关。
 
 本轮定向结果：Core 上下文验收 12 passed / 1 ignored（私人日志 fixture 默认跳过）、上下文单测 5 passed、分页 8 passed、Auto 路由 9 passed；Desktop 上述用例合跑 8 passed（含初始化／清理）。桌／盒各完成两轮、10 次工具调用；文字状态保留仍为 `journal_update=true`、`summary_failed_after_update=true`、`latest_result_visible=true`、revision 5 / objects 1；玻璃仍为 12 页、1,107B、17 次推进。
+
+## 12. 2026-11-21 重复摘要等待与工具循环诊断
+
+只读 Desktop 的 agent 诊断及 task `e00dafce-0189-46e5-b782-c5e5d1e64922` 的 TaskLine／DetailBook，按 run、逻辑 advance 和物理 attempt 关联，得到下列时间分项。工具往返含 Core `detail_get`，时间为日志时间差，不是精确 CPU 耗时；分项之间还存在日志、调度等开销。
+
+| run | 总时长 | 模型推进 | 可选摘要 | 工具往返 |
+| --- | ---: | ---: | ---: | ---: |
+| `612d8506-596c-4e33-bcc5-a1375504cbca` | 199.722s | 20 次／约 136.707s | 6 次超时／59.449s | 1.300s（宿主 0.796s） |
+| `a191652a-8091-407d-bc91-6df7c9b81dc4` | 225.838s | 16 次／103.301s | 12 次超时／119.398s | 1.214s（宿主 1.126s） |
+
+完成的第二个 run 中，16 次推进均为 `attempt_index=1`，路由 16 次 selected／16 次 succeeded，只有一个候选；没有单请求重试、Auto failover、stream fallback 或 backoff。12 次摘要是推进之外的物理请求，每次约等待 10 秒。21 次工具调用包括 `project.scene` 12 次、`studio.status` 2 次、`cam.status` 1 次、`detail_get` 1 次、`scene.view` 3 次、`project.apply` 2 次。第一次 apply 在 turn 21 返回 `permission_denied`，包含 `unsupported_scope`；唯一成功的创建在 turn 35、seq 448、call `call_cad2915f2d7d4721a67e751a`，147B 结果确认 revision 3，距 run 起点 222.011s。最终回答在其后 3.827s 正常结束，turn 36 请求保留该成功调用的 assistant／tool 配对。因此这份记录中的反复读取发生在创建成功之前，不是成功写入后被 Core 丢失并重放。
+
+反复调用均由不同 `AssistantAction` 中的新模型 tool calls 发出。相同参数的 scene 读取有两组：空参数 7 次、另一组参数 5 次，各组结果 DetailRef 相同；现有参数摘要与原文引用足以离线识别这些重复。3 次 scene.view 参数相同，但结果引用不同，包含临时绑定 ID，Core 不能据此推断领域状态是否有进展。当前 Core 没有运行时无进展检测或告警；本次不添加按次数停机，也不把预算终止当作任务成功。具体工具能力与 `unsupported_scope` 反馈由宿主负责。
+
+Core 缺陷是每次 advance 重新创建 `ContextPreparation`，摘要失败状态只活在单次推进及候选切换中。新的工具 turn 又获得完整可选摘要时限，导致同一 run 重复等待。现在从已落盘、同 run 的首条 `ContextCompactionFailed` 恢复失败决定，后续压缩范围直接复用有界日志事实降级；export／load／resume 同样有效，新用户 run 不继承该限制。后续降级记录的 reason 明确标记复用，统计物理摘要次数应使用 `ModelUsageSnapshot.attempt_id`，不能按失败标记条数计数。正常完成仍要求模型返回无 tool calls 的最终回答，不新增领域规则、窗口、估算、schema 或 ABI 变更。
+
+新增本地 fixture 同时覆盖 HTTP 503 和超时：一次成功写入后连续 6 次读取、最终回答、同 run 恢复、新用户请求。先复现同 run 3 次物理摘要，再验证只发起 1 次；恢复不再发摘要且不执行工具，新用户 run 可再次摘要。每次请求仍检查完整预算与工具配对，确认成功写入在后续视图中持续可见。定向结果为上下文验收 13 passed／1 ignored、上下文单测 5 passed、分页 8 passed、Auto 路由 9 passed；新 release 的 Desktop localhost／offscreen 既有用例合跑 8 passed。玻璃用例本次为 16 次推进、1 次摘要、11 页累计 1,107B，文字保留与写后切换仍通过。未发真实网关请求，未操作运行中的窗口，未新增用户正文、完整请求／结果或凭证诊断。
+
+对上述完成 run，避免后续 11 次摘要超时对应约 109.4s 的历史等待量；这是依据日志的反事实估计，不是修复后真实服务的实测提速。模型自主选择重复读取的剩余时间仍需宿主能力与模型行为的集成验收。
+
+交付前另显式运行私人日志 fixture：原四工具失败与连续编辑失败均以本地 provider 恢复到下一模型回答，工具执行次数为零；ABI manifest 3 passed、release 导出 28 个既有符号、TaskMemo schema 6，Clippy `-D warnings`、format 与 diff 检查通过。

@@ -708,6 +708,123 @@ async fn summary_failure_or_oversized_reply_preserves_facts_and_continues_withou
 }
 
 #[tokio::test]
+async fn a_failed_summary_is_not_retried_on_every_advance_or_same_run_reload() {
+    for mode in [
+        SummaryMode::Http,
+        SummaryMode::Slow(Duration::from_secs(60)),
+    ] {
+        let dir = tempdir().unwrap();
+        let effects = Arc::new(Mutex::new(Vec::new()));
+        let mut replies = vec![Ok(call(
+            "saved-write",
+            "project.apply",
+            json!({"payload":"p".repeat(1800)}),
+        ))];
+        for index in 0..6 {
+            replies.push(Ok(call(
+                &format!("read-{index}"),
+                "project.scene",
+                json!({}),
+            )));
+        }
+        replies.extend([
+            Ok(ModelReply::text("finished")),
+            Ok(call(
+                "new-read",
+                "project.scene",
+                json!({"payload":"p".repeat(1800)}),
+            )),
+            Ok(ModelReply::text("next request finished")),
+        ]);
+        let model = LocalModel::new(replies, mode);
+        // Leave enough time for journal fsync and candidate planning before
+        // dispatch, including under a concurrently running test suite.
+        let timeout = Duration::from_secs(2);
+        let engine = engine_with_timeout(dir.path(), model.clone(), effects.clone(), timeout);
+        assert_eq!(
+            terminal(
+                engine
+                    .submit("write once then inspect".into())
+                    .await
+                    .unwrap()
+            )
+            .await,
+            (RunStatus::Done, "finished".into())
+        );
+        assert_eq!(
+            model.summaries.lock().unwrap().len(),
+            1,
+            "a failed optional summary must not restart its deadline on the next advance"
+        );
+        {
+            let advances = model.advances.lock().unwrap();
+            assert_eq!(advances.len(), 8);
+            for messages in &advances[1..] {
+                assert!(
+                    messages
+                        .iter()
+                        .any(
+                            |message| message.tool_call_id.as_deref() == Some("saved-write")
+                                || message
+                                    .text_content()
+                                    .is_some_and(|text| text.contains("saved-write")
+                                        && text.contains("Succeeded"))
+                        ),
+                    "read-only calls cannot erase the confirmed write"
+                );
+            }
+        }
+        let memo = engine.export(None).await.unwrap();
+        assert!(memo.payload.taskline.iter().any(|entry| matches!(&entry.event,
+            TaskEvent::ContextCompactionFailed { reason, .. }
+                if reason.starts_with("summary fallback reused after earlier failure in this run:"))));
+        let resume_at = memo
+            .payload
+            .taskline
+            .iter()
+            .rev()
+            .find_map(|entry| match entry.event {
+                TaskEvent::ToolResulted { turn_id: 7, .. } => Some(entry.seq),
+                _ => None,
+            })
+            .unwrap();
+        let checkpoint = engine.export(Some(resume_at)).await.unwrap();
+        let resume_dir = tempdir().unwrap();
+        let resumed_model = LocalModel::new(vec![Ok(ModelReply::text("resumed"))], mode);
+        let mut config = EngineConfig::new(resume_dir.path());
+        config.system_prompt = "s".repeat(270);
+        config.model_timeout = timeout;
+        let loaded = Engine::load_with_policy(
+            config,
+            resumed_model.clone(),
+            registry(effects.clone()),
+            &checkpoint,
+            Arc::new(SimpleToolPolicy::new(Vec::new(), ApprovalMode::FullAccess)),
+        )
+        .unwrap();
+        assert_eq!(
+            terminal(loaded.resume().await.unwrap()).await,
+            (RunStatus::Done, "resumed".into())
+        );
+        assert!(
+            resumed_model.summaries.lock().unwrap().is_empty(),
+            "same-run recovery must retain the failed-summary decision"
+        );
+        assert_eq!(effects.lock().unwrap().len(), 7);
+        assert_eq!(
+            terminal(engine.continue_task("new request".into()).await.unwrap()).await,
+            (RunStatus::Done, "next request finished".into())
+        );
+        assert_eq!(
+            model.summaries.lock().unwrap().len(),
+            2,
+            "a later user request may try an optional summary again"
+        );
+        assert_eq!(effects.lock().unwrap().len(), 8);
+    }
+}
+
+#[tokio::test]
 async fn optional_summary_shares_one_deadline_across_leaves_and_continues() {
     let dir = tempdir().unwrap();
     let effects = Arc::new(Mutex::new(Vec::new()));
