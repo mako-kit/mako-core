@@ -554,3 +554,52 @@ event 是 attempt/run/task 的 snapshot，不是 delta；`EventEnvelope.seq` 仍
 - 旧 custom ModelClient 继续编译，旧 C consumer 忽略新增 event/字段，ABI manifest 仍精确为 28 个符号。
 
 测试只用 fake client/loopback provider，不调用付费模型，不截图录屏；review 放行前不改 runtime。
+
+## 14. 移动 C ABI 产物（2026-11-22）
+
+本次生产代码基线为 `ea608a73120fdae2ff4c5171da8eaa79e7ac67b4`，crate 版本 `0.1.0`、C ABI 28 个符号、TaskMemo schema 6。移动端沿用本文的 host-tools、显式 per-engine key、run options、Auto 和 conversation 接口；没有第二套 Agent loop 或移动专用领域规则。打包时检查 `src/`、Cargo manifest/lock 与 header 均等于该基线。旧 `target/aarch64-linux-android/release/libmako_core.so` 是 11 月 9 日产物，28 个导出本身不能证明包含后续修复，故本次使用既有工具链与缓存离线补建。未修改其他仓库。
+
+交付目录为 `target/mobile/mako-core-mobile-ea608a7/`，压缩包为 `target/mobile/mako-core-mobile-ea608a7.tar.gz`。含统一 `include/mako_core.h`、Core MIT LICENSE、Cargo.lock、`manifest.json`、全包 `SHA256SUMS`、本文副本、同一份 C consumer 及第三方许可原文。许可索引 conservatively 包含正常与构建依赖共 128 个 crate（含编译期依赖），另附 Rust 标准库 copyright／license；没有下载依赖。产物均不含 `mako-system-tools`、worker 或 CAD/CAM/IoT 实现；保留的 MCP stdio 是宿主显式配置的传输能力，移动 host-tools 接入不依赖它，移动端不应配置外部子进程。
+
+| 目标 | 包内路径 | 实测要求与状态 |
+| --- | --- | --- |
+| Android arm64 | `android/arm64-v8a/libmako_core.so` | NDK `28.2.13676358`、API 24；ELF AArch64，LOAD 对齐 16 KiB；NEEDED 仅 `libc.so/libm.so/libdl.so`，由系统提供，不需要额外 C++／Rust 动态 runtime。C consumer 已交叉编译并链接，未上设备执行。 |
+| iOS Simulator arm64 | `ios/simulator-arm64/libmako_core.a` | Xcode SDK 26.5、最低 iOS 15.0；静态链接 C consumer 为 Mach-O arm64，`LC_BUILD_VERSION.platform=IOSSIMULATOR`。Rust runtime 已入静态库；rustc 给出的 native libs 为 `-liconv -lSystem -lc -lm`，Apple clang 默认系统链接之外追加 `-liconv` 已链接通过。未启动或运行模拟器。 |
+| iOS device arm64 | **未交付** | 缺已安装／缓存的 `rust-std` target `aarch64-apple-ios`；`cargo check --offline --locked -p mako-core --lib --target aarch64-apple-ios` 实际报 `E0463: can't find crate for core`。设备 SDK 已有，但不能代替 Rust target；没有安装依赖，也没有把 simulator 静态库当作真机库。 |
+
+库 SHA256：
+
+```text
+a628b773dbedd2fbe6e81b59fecacf2b871db61185fb099e48b5c8a8fc190dde  android/arm64-v8a/libmako_core.so
+b3dc055b328eb57e1514bc2cac4e5eaf0a945f98c6558a323c94ce1cbf486920  ios/simulator-arm64/libmako_core.a
+```
+
+必要构建命令如下，仅使用已批准 NDK 与已安装 Rust targets；不更改 `Cargo.toml` 的 crate type 或公开契约。Android 工具链路径以本机 SDK 根路径解析，下面在 Core 仓库执行：
+
+```sh
+ndk_bin=/Users/qy/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android24-clang" \
+CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android24-clang" \
+AR_aarch64_linux_android="$ndk_bin/llvm-ar" \
+cargo build --offline --locked --release -p mako-core --lib --target aarch64-linux-android
+
+IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+cargo rustc --offline --locked --release -p mako-core --lib \
+  --target aarch64-apple-ios-sim --crate-type staticlib -- --print native-static-libs
+
+"$ndk_bin/aarch64-linux-android24-clang" -Wall -Wextra -Werror \
+  tests/c_abi_consumer.c -I include -L target/aarch64-linux-android/release \
+  -lmako_core -o target/aarch64-linux-android/release/mako-c-consumer
+
+xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator \
+  -isysroot "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+  -Wall -Wextra -Werror tests/c_abi_consumer.c -I include \
+  target/aarch64-apple-ios-sim/release/libmako_core.a -liconv \
+  -o target/aarch64-apple-ios-sim/release/mako-c-consumer
+```
+
+同一 C consumer 的符号数组使用外部链接，确保全部 28 个地址在真实链接时可达；测试复用 `tests/c_abi_consumer.c`，不复制一套移动 API。Android 动态导出、simulator 静态定义及最终 C executable 中的 28 个 `mako_*` 均与 header 一致。Xcode 的 `nm` 解析 Rust 1.99 嵌入 LLVM 23 bitcode 时版本不匹配，检查静态库机器码符号应使用 `nm --no-llvm-bc --quiet -gU`；实际 Apple linker 已成功链接，无需修改或重建标准库。若宿主只用 FFI 按名称找符号，应在最终 app 链接时保留并导出这些入口，不能仅把 `.a` 放入工程后假定链接器会自动保留；本次验证的是直接 C 引用的消费方式。
+
+宿主接入须显式 `builtin_tools=false`，不传 `host_sandbox` 等已退役系统字段；凭证走 `mako_engine_create_with_api_key`／`mako_load_with_api_key`，不改进程环境。engine/run 的全部 ABI 调用仍需回到创建它们的同一 OS 工作线程。Android 将 `.so` 放入 `jniLibs/arm64-v8a` 并链接 `mako_core`；iOS 将匹配平台的静态库与 header 链入宿主，不能合并同为 arm64 的 simulator/device slice。本轮不向其他仓复制产物或修改其固定旧 commit 的构建脚本，由两端 owner 按上述 provenance 和 header 接入。
+
+本地验收：ABI manifest 3 passed、纯 Core 边界 2 passed、原生 C 编译链接运行 1 passed；另完成两种移动目标的 C 交叉链接与符号／平台检查。没有真实模型或设备请求，没有启动窗口或模拟器，没有改系统配置。device 的缺口必须在批准安装对应 Rust target 后再构建、链接和交付，不能据 simulator 结果宣称真机通过。
