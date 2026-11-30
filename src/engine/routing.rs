@@ -10,11 +10,7 @@ pub(super) struct RouteRequest<'a> {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
+    crate::platform::unix_ms()
 }
 
 fn record(
@@ -117,7 +113,7 @@ impl RouteHistory {
 }
 
 struct RouteClock {
-    started: tokio::time::Instant,
+    started: crate::platform::time::Instant,
     summary_deadline_ms: u64,
     candidate_deadline_ms: u64,
 }
@@ -171,7 +167,7 @@ pub(super) async fn advance_routed(
     emitter: &mut EventEmitter,
     request: RouteRequest<'_>,
 ) -> Result<ChatOutcome, EngineError> {
-    let started = tokio::time::Instant::now();
+    let started = crate::platform::time::Instant::now();
     let entries = inner.replay()?;
     let routing = request.options.routing.as_ref().expect("routed request");
     let tools = inner.tool_specs();

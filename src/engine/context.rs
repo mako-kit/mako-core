@@ -8,7 +8,7 @@ pub(super) struct ContextPreparation<'a> {
     run_id: &'a str,
     turn_id: u32,
     inbox: &'a mut ControlInbox,
-    started: tokio::time::Instant,
+    started: crate::platform::time::Instant,
     allowance: Duration,
     pub(super) summary_failure: Option<String>,
 }
@@ -16,7 +16,7 @@ pub(super) struct ContextPreparation<'a> {
 impl<'a> ContextPreparation<'a> {
     pub(super) fn restrict_to(
         &mut self,
-        started: tokio::time::Instant,
+        started: crate::platform::time::Instant,
         failure: Option<String>,
         remaining: Duration,
     ) {
@@ -36,7 +36,7 @@ impl<'a> ContextPreparation<'a> {
             run_id,
             turn_id,
             inbox,
-            started: tokio::time::Instant::now(),
+            started: crate::platform::time::Instant::now(),
             allowance: timeout.min(Duration::from_secs(10)),
             summary_failure: None,
         }
@@ -302,6 +302,7 @@ async fn summary_request(
             model: options.model.clone(),
         },
     )?;
+    inner.checkpoint().await?;
     // Journal fsync also consumes the shared deadline. Recompute after the
     // attempt starts so slow persistence cannot extend provider waiting.
     let remaining = step.allowance.saturating_sub(step.started.elapsed());

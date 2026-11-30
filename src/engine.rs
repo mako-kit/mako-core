@@ -28,6 +28,7 @@ use crate::taskmemo::conversation::{
 };
 use crate::taskmemo::detailbook::{DetailBook, DetailError, DetailKind, DetailRef, FsDetailBook};
 use crate::taskmemo::envelope::{export_taskmemo, load_taskmemo, Envelope, EnvelopeError};
+use crate::taskmemo::storage::{DetailStore, JournalStore, Persistence};
 use crate::taskmemo::taskline::{
     FsTaskLine, Journaled, ModelAttemptState, ModelRequestPurpose, ModelUsageSnapshot,
     PartialDetail, SeqRange, TaskDirLease, TaskEvent, TaskLine, TaskLineError, TaskLineWarning,
@@ -222,11 +223,13 @@ struct EngineInner {
     policy: Arc<dyn ToolPolicy>,
     tools: Mutex<ToolState>,
     host_tools: Arc<HostToolBroker>,
-    taskline: Arc<Mutex<FsTaskLine>>,
+    taskline: Arc<Mutex<JournalStore>>,
     // Kept directly on EngineInner so detached run handles/tasks retain the
     // writer lease even after every public Engine handle is dropped.
-    _taskdir_lease: Arc<TaskDirLease>,
-    detailbook: Arc<Mutex<FsDetailBook>>,
+    _taskdir_lease: Option<Arc<TaskDirLease>>,
+    detailbook: Arc<Mutex<DetailStore>>,
+    persistence: Option<Arc<dyn Persistence>>,
+    persisted_seq: tokio::sync::Mutex<u64>,
     active_run: Mutex<Option<String>>,
     /// Per-task input queue (in-memory, volatile — see `InputQueue`). Shared
     /// with each `RunHandle` so a steer that arrives after the run has
@@ -389,7 +392,7 @@ impl RunHandle {
         let taskline = lock(&self.inner.taskline);
         taskline.ensure_healthy()?;
         let detailbook = lock(&self.inner.detailbook);
-        export_taskmemo(&taskline, &detailbook, upto_seq).map_err(EngineError::from)
+        export_taskmemo(&*taskline, &*detailbook, upto_seq).map_err(EngineError::from)
     }
 }
 
@@ -417,7 +420,7 @@ impl Engine {
         let taskline = FsTaskLine::new(&config.taskdir)?;
         let detailbook = FsDetailBook::new(&config.taskdir)?;
         Ok(Self::from_parts(
-            config, model, tools, policy, taskline, detailbook,
+            config, model, tools, policy, JournalStore::File(taskline), DetailStore::File(detailbook), None,
         ))
     }
 
@@ -451,8 +454,9 @@ impl Engine {
             model,
             tools,
             policy,
-            loaded.taskline,
-            loaded.detailbook,
+            JournalStore::File(loaded.taskline),
+            DetailStore::File(loaded.detailbook),
+            None,
         ))
     }
 
@@ -482,12 +486,14 @@ impl Engine {
         model: Arc<dyn ModelClient>,
         tools: ToolRegistry,
         policy: Arc<dyn ToolPolicy>,
-        taskline: FsTaskLine,
-        detailbook: FsDetailBook,
+        taskline: JournalStore,
+        detailbook: DetailStore,
+        persistence: Option<Arc<dyn Persistence>>,
     ) -> Self {
         let (auto_run_tx, auto_run_rx) = mpsc::unbounded_channel();
         let host_tools = Arc::new(HostToolBroker::default());
         let taskdir_lease = taskline.lease();
+        let persisted_seq = tokio::sync::Mutex::new(taskline.next_seq().saturating_sub(1));
         Self {
             inner: Arc::new(EngineInner {
                 routing_scope_id: Uuid::new_v4().to_string(),
@@ -503,6 +509,8 @@ impl Engine {
                 taskline: Arc::new(Mutex::new(taskline)),
                 _taskdir_lease: taskdir_lease,
                 detailbook: Arc::new(Mutex::new(detailbook)),
+                persistence,
+                persisted_seq,
                 active_run: Mutex::new(None),
                 queue: Arc::new(Mutex::new(InputQueue::default())),
                 detail_page_in: Mutex::new(HashMap::new()),
@@ -514,6 +522,26 @@ impl Engine {
 
     pub fn config(&self) -> &EngineConfig {
         &self.inner.config
+    }
+
+    /// Use a host-owned durable TaskMemo instead of a filesystem directory.
+    /// `envelope` must be the host's last committed snapshot, or None for a
+    /// new task. Commits are atomic compare-and-swap transactions.
+    pub fn with_persistence(
+        config: EngineConfig,
+        model: Arc<dyn ModelClient>,
+        tools: ToolRegistry,
+        policy: Arc<dyn ToolPolicy>,
+        persistence: Arc<dyn Persistence>,
+        envelope: Option<&Envelope>,
+    ) -> Result<Self, EngineError> {
+        let (taskline, detailbook) = JournalStore::memory(envelope)?;
+        Ok(Self::from_parts(config, model, tools, policy, taskline, detailbook, Some(persistence)))
+    }
+
+    /// Confirm host storage before publishing durable events or snapshots.
+    pub async fn checkpoint(&self) -> Result<(), EngineError> {
+        self.inner.checkpoint().await
     }
 
     pub(crate) fn allows_routed_images(&self, requested: &RunOptions) -> Result<bool, EngineError> {
@@ -562,7 +590,7 @@ impl Engine {
         let taskline = lock(&self.inner.taskline);
         taskline.ensure_healthy()?;
         let detailbook = lock(&self.inner.detailbook);
-        export_taskmemo(&taskline, &detailbook, upto_seq).map_err(EngineError::from)
+        export_taskmemo(&*taskline, &*detailbook, upto_seq).map_err(EngineError::from)
     }
 
     /// Atomically add the one host capability manifest before the first run.
@@ -954,7 +982,7 @@ impl ControlInbox {
         if self.take_cancelled() {
             return DecisionWait::Cancelled;
         }
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = crate::platform::time::Instant::now() + timeout;
         loop {
             if let Some(decision) = self.take_decision(call_id) {
                 return DecisionWait::Decision(decision);
@@ -965,13 +993,13 @@ impl ControlInbox {
             if !self.rx_open {
                 return DecisionWait::Interrupted("host control channel closed".into());
             }
-            let now = tokio::time::Instant::now();
+            let now = crate::platform::time::Instant::now();
             if now >= deadline {
                 return DecisionWait::Timeout;
             }
             let rx_open = self.rx_open;
             tokio::select! {
-                _ = tokio::time::sleep(deadline - now) => return DecisionWait::Timeout,
+                _ = crate::platform::time::sleep(deadline - now) => return DecisionWait::Timeout,
                 msg = self.rx.recv(), if rx_open => {
                     self.absorb(msg);
                     if self.cancelled {
@@ -1015,7 +1043,7 @@ impl ControlInbox {
             .model
             .chat_with_usage(call.messages, call.tools, call.options, observer);
         tokio::pin!(future);
-        let mut timer = Box::pin(tokio::time::sleep(call.timeout));
+        let mut timer = Box::pin(crate::platform::time::sleep(call.timeout));
         loop {
             let rx_open = self.rx_open;
             tokio::select! {
@@ -1061,7 +1089,7 @@ impl ControlInbox {
             observer,
         );
         tokio::pin!(future);
-        let mut timer = Box::pin(tokio::time::sleep(call.timeout));
+        let mut timer = Box::pin(crate::platform::time::sleep(call.timeout));
         loop {
             let rx_open = self.rx_open;
             tokio::select! {
@@ -1427,7 +1455,7 @@ fn spawn_run(
         inner: inner.clone(),
         run_options: run_options.clone(),
     };
-    tokio::spawn(async move {
+    crate::platform::spawn(async move {
         run_task(
             inner,
             run_id,
@@ -1451,7 +1479,11 @@ async fn run_task(
     resume: bool,
     run_options: ResolvedRunOptions,
 ) {
-    let outcome = match run_loop(&inner, &mut inbox, &mut emitter, resume, &run_options).await {
+    let result = match inner.checkpoint().await {
+        Ok(()) => run_loop(&inner, &mut inbox, &mut emitter, resume, &run_options).await,
+        Err(error) => Err(error),
+    };
+    let outcome = match result {
         Ok(outcome) => outcome,
         Err(err) => LoopOutcome::Failed(Failure::internal(err.to_string())),
     };
@@ -1862,7 +1894,7 @@ async fn snapshot_and_advance(
     emitter: &mut EventEmitter,
     mut request: AdvanceRequest<'_>,
 ) -> Result<ChatOutcome, EngineError> {
-    let started = tokio::time::Instant::now();
+    let started = crate::platform::time::Instant::now();
     let source_upto_seq = lock(&inner.taskline).next_seq().saturating_sub(1);
     inner.append(TaskEvent::RequestSnapshot {
         run_id: request.run_id.into(),
@@ -1892,10 +1924,10 @@ async fn advance(
     let mut next_attempt_index = 1;
     let deadline = request
         .timeout
-        .map(|timeout| tokio::time::Instant::now() + timeout);
+        .map(|timeout| crate::platform::time::Instant::now() + timeout);
     let remaining = || {
         deadline
-            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .map(|deadline| deadline.saturating_duration_since(crate::platform::time::Instant::now()))
             .unwrap_or(inner.config.model_timeout)
     };
     if inner.model.supports_streaming() {
@@ -1914,6 +1946,7 @@ async fn advance(
                 },
             )?;
             next_attempt_index += 1;
+            inner.checkpoint().await?;
             let mut sink = EmitSink::new(emitter);
             let outcome = inbox
                 .chat_stream(
@@ -1972,6 +2005,7 @@ async fn advance(
             model: request.run_options.model.clone(),
         },
     )?;
+    inner.checkpoint().await?;
     let outcome = inbox
         .chat(
             ModelCall {
@@ -2174,6 +2208,12 @@ async fn execute_batch(
                 operation_id
             }
         };
+
+        // The write intent and all preceding results must be durable before
+        // any executor can observe a new operation. A storage failure must
+        // never turn into a repeated or unjournaled side effect.
+        inner.checkpoint().await?;
+        if inbox.take_cancelled() { return Ok(BatchOutcome::Cancelled); }
 
         let mut output = match execution {
             ToolExecution::InProcess => tokio::select! {
@@ -2634,7 +2674,7 @@ async fn execute_in_process_tool(inner: &EngineInner, name: &str, args: Value) -
     let Some(tool) = inner.tool(name) else {
         return ToolOutput::error(DetailKind::ToolError, format!("unknown tool `{name}`"));
     };
-    match tokio::time::timeout(inner.config.tool_timeout, tool.execute(args)).await {
+    match crate::platform::time::timeout(inner.config.tool_timeout, tool.execute(args)).await {
         Ok(Ok(output)) => output,
         Ok(Err(err)) => ToolOutput::error(DetailKind::ToolError, err.to_string()),
         Err(_) => {
@@ -3097,6 +3137,27 @@ fn open_turn_id(entries: &[Journaled]) -> Option<u32> {
 }
 
 impl EngineInner {
+    async fn checkpoint(&self) -> Result<(), EngineError> {
+        self.ensure_healthy()?;
+        let Some(persistence) = &self.persistence else { return Ok(()); };
+        let mut committed = self.persisted_seq.lock().await;
+        loop {
+        let snapshot = {
+            let journal = lock(&self.taskline);
+            journal.ensure_healthy()?;
+            if journal.next_seq().saturating_sub(1) <= *committed { return Ok(()); }
+            export_taskmemo(&*journal, &*lock(&self.detailbook), None)?
+        };
+        // Do not propagate host rejection text (it could include a key or
+        // arbitrary storage data) into model prompts, events or diagnostics.
+        if !matches!(crate::platform::time::timeout(self.config.model_timeout,
+            persistence.commit(&snapshot, *committed)).await, Ok(Ok(()))) {
+            lock(&self.taskline).poison();
+            return self.ensure_healthy();
+        }
+        *committed = snapshot.payload.snapshot_upto_seq;
+        }
+    }
     fn ensure_healthy(&self) -> Result<(), EngineError> {
         Ok(lock(&self.taskline).ensure_healthy()?)
     }
@@ -3218,7 +3279,6 @@ async fn finalize(
 ) -> bool {
     // Lock order is always active_run -> taskline. This avoids a deadlock with
     // submit(), which holds the active slot while appending RunStarted.
-    let mut active = lock(&inner.active_run);
     let terminal_status;
     let host_event: Option<Event>;
     let persistence: Result<(), EngineError>;
@@ -3326,6 +3386,11 @@ async fn finalize(
         }
     }
 
+    let persistence = match persistence {
+        Ok(()) => inner.checkpoint().await,
+        Err(error) => Err(error),
+    };
+    let mut active = lock(&inner.active_run);
     if let Err(err) = persistence {
         *lock(&status) = RunStatus::Failed;
         clear_active(&mut active, &run_id);

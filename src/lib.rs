@@ -8,6 +8,7 @@ pub mod capability;
 pub mod engine;
 pub mod event;
 pub mod model;
+pub mod platform;
 pub mod prompt;
 pub mod taskmemo;
 pub mod tools;

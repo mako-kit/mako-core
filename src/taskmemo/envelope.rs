@@ -128,8 +128,8 @@ impl Envelope {
 /// caller is responsible for choosing a stable sequence (for example, an
 /// already-observed `EventEnvelope.seq` or the last journal seq after pause).
 pub fn export_taskmemo(
-    taskline: &FsTaskLine,
-    detailbook: &FsDetailBook,
+    taskline: &impl TaskLine,
+    detailbook: &impl DetailBook,
     upto_seq: Option<u64>,
 ) -> Result<Envelope, EnvelopeError> {
     let all_entries = taskline.replay()?;
@@ -195,6 +195,47 @@ pub fn load_taskmemo(
     taskdir: impl Into<PathBuf>,
     envelope: &Envelope,
 ) -> Result<LoadedTaskMemo, EnvelopeError> {
+    let contents = validate_envelope(envelope)?;
+    let payload = &envelope.payload;
+    let manifest = collect_manifest(&payload.manifest)?;
+    let taskdir = taskdir.into();
+    let lease = TaskDirLease::try_acquire(&taskdir)?;
+    ensure_empty_dir(&taskdir)?;
+    let import_marker = taskdir.join(IMPORT_INCOMPLETE_FILE);
+    let mut marker = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&import_marker)
+        .map_err(|e| io_error(&import_marker, e))?;
+    marker.write_all(b"taskmemo import is not complete\n")
+        .map_err(|e| io_error(&import_marker, e))?;
+    marker.sync_all().map_err(|e| io_error(&import_marker, e))?;
+    drop(marker);
+    sync_dir(&taskdir)?;
+    let mut detailbook = FsDetailBook::new(&taskdir)?;
+    for (key, detail) in &manifest {
+        let content = contents.get(key).expect("validated blob");
+        let stored = detailbook.put(detail.kind, content)?;
+        if stored.key != *key {
+            return Err(EnvelopeError::BlobHashMismatch(key.clone()));
+        }
+    }
+    let mut taskline = FsTaskLine::new_with_lease(&taskdir, lease)?;
+    for (index, entry) in payload.taskline.iter().enumerate() {
+        let seq = taskline.append(entry.event.clone())?;
+        if seq != entry.seq {
+            return Err(EnvelopeError::InvalidJournalSeq { index, seq });
+        }
+    }
+    fs::remove_file(&import_marker).map_err(|e| io_error(&import_marker, e))?;
+    sync_dir(&taskdir)?;
+    Ok(LoadedTaskMemo { taskline, detailbook })
+}
+
+/// Validate an import completely before publishing it to any backend.
+pub(crate) fn validate_envelope(
+    envelope: &Envelope,
+) -> Result<HashMap<String, Vec<u8>>, EnvelopeError> {
     if !SUPPORTED_SCHEMA_VERSIONS.contains(&envelope.schema_version) {
         return Err(EnvelopeError::UnsupportedSchema(envelope.schema_version));
     }
@@ -253,49 +294,7 @@ pub fn load_taskmemo(
         contents.insert(key.clone(), content);
     }
 
-    let taskdir = taskdir.into();
-    let lease = TaskDirLease::try_acquire(&taskdir)?;
-    ensure_empty_dir(&taskdir)?;
-    let import_marker = taskdir.join(IMPORT_INCOMPLETE_FILE);
-    let mut marker = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&import_marker)
-        .map_err(|e| io_error(&import_marker, e))?;
-    marker
-        .write_all(b"taskmemo import is not complete\n")
-        .map_err(|e| io_error(&import_marker, e))?;
-    marker.sync_all().map_err(|e| io_error(&import_marker, e))?;
-    drop(marker);
-    sync_dir(&taskdir)?;
-
-    // Details first: a journal entry must never point at a missing blob.
-    let mut detailbook = FsDetailBook::new(&taskdir)?;
-    for (key, detail) in &manifest {
-        let content = contents
-            .get(key)
-            .expect("blob existence was validated above");
-        let stored = detailbook.put(detail.kind, content)?;
-        if stored.key != *key {
-            return Err(EnvelopeError::BlobHashMismatch(key.clone()));
-        }
-    }
-
-    let mut taskline = FsTaskLine::new_with_lease(&taskdir, lease)?;
-    for (index, entry) in payload.taskline.iter().enumerate() {
-        let seq = taskline.append(entry.event.clone())?;
-        if seq != entry.seq {
-            return Err(EnvelopeError::InvalidJournalSeq { index, seq });
-        }
-    }
-
-    fs::remove_file(&import_marker).map_err(|e| io_error(&import_marker, e))?;
-    sync_dir(&taskdir)?;
-
-    Ok(LoadedTaskMemo {
-        taskline,
-        detailbook,
-    })
+    Ok(contents)
 }
 
 fn collect_journal_refs(entries: &[Journaled]) -> HashMap<String, DetailRef> {

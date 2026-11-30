@@ -464,7 +464,7 @@ impl Tool for HostTool {
             request_id,
             armed: true,
         };
-        match tokio::time::timeout(self.timeout, receiver).await {
+        match crate::platform::time::timeout(self.timeout, receiver).await {
             Ok(Ok(Ok(result))) => {
                 guard.disarm();
                 Ok(result.into_output())

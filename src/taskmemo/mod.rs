@@ -3,6 +3,7 @@
 pub mod conversation;
 pub mod detailbook;
 pub mod envelope;
+pub mod storage;
 pub mod taskline;
 pub mod types;
 pub mod usage;

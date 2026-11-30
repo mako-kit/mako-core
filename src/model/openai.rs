@@ -373,11 +373,7 @@ fn retry_after_ms(value: Option<&str>) -> u64 {
         let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
         let target =
             (u64::try_from(days).ok()? * 86400 + clock[0] * 3600 + clock[1] * 60 + clock[2]) * 1000;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
+        let now = crate::platform::unix_ms();
         Some(target.saturating_sub(now))
     };
     parse_date().unwrap_or(60_000)
