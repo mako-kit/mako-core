@@ -614,3 +614,24 @@ xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 \
 宿主接入须显式 `builtin_tools=false`，不传 `host_sandbox` 等已退役系统字段；凭证走 `mako_engine_create_with_api_key`／`mako_load_with_api_key`，不改进程环境。engine/run 的全部 ABI 调用仍需回到创建它们的同一 OS 工作线程。Android 将 `.so` 放入 `jniLibs/arm64-v8a` 并链接 `mako_core`；iOS 将匹配平台的静态库与 header 链入宿主，不能合并同为 arm64 的 simulator/device slice。本轮不向其他仓复制产物或修改其固定旧 commit 的构建脚本，由两端 owner 按上述 provenance 和 header 接入。
 
 本地验收：ABI manifest 3 passed、纯 Core 边界 2 passed、原生 C 编译链接运行 1 passed；另完成三种移动目标的 C 交叉链接与符号／平台检查。首批 device 构建曾因缺 target 报 `E0463`；总架构随后按授权安装当前 stable 对应标准库，本次实际构建与链接关闭该缺口，没有升级工具链或修改 Core 算法／ABI。没有真实模型或设备请求，没有启动窗口或模拟器；Core owner 未改系统配置。真机运行、签名及宿主集成由消费端验证，不据本次链接验收宣称已经完成。
+
+## 15. Desktop 与移动统一 C ABI 产物（2026-12-03）
+
+四个平台均使用 `53f13ad5477e282d2d16a3e8a2a556794bc9f10f` 的 Git 归档，在独立的空构建目录中使用 Rust 1.99.1 离线锁定构建。crate 版本为 `0.1.0`，四个库均逐项核对全部 28 个 C ABI 符号。与上一批 `ea608a7` 相比，公开头文件与 C ABI 实现一致。TaskMemo 写出 schema 6，读取 schema 1–6。
+
+本地包位于 `target/delivery/mako-core-53f13ad.tar.gz`，解包目录内的 `manifest.json` 记录源码 commit、目标、链接要求、平台验证和各库 SHA256。包内还有统一头文件、锁文件、许可、C consumer、跨版本 TaskMemo 验收脚本及 `SHA256SUMS`。压缩包已实际解包并逐项验证 SHA256。
+
+压缩包 SHA256 为 `64a07449226ce9ede9acd626e114e421c3a20da36c974fbc285ff1ff2e343628`。
+
+| 目标 | 包内库 | 验证 |
+| --- | --- | --- |
+| macOS arm64 | `macos/arm64/libmako_core.dylib` | Xcode SDK 26.5，Mach-O 声明最低 macOS 11.0，install name 为 `@rpath/libmako_core.dylib`。C consumer 链接并运行。 |
+| Android arm64 | `android/arm64-v8a/libmako_core.so` | NDK 28.2.13676358，API 24，ELF LOAD 段对齐 16 KiB。C consumer 交叉链接。系统提供 libc、libm、libdl。 |
+| iOS Simulator arm64 | `ios/simulator-arm64/libmako_core.a` | SDK 26.5、最低 15.0。C consumer 追加 `-liconv` 交叉链接，标记 `IOSSIMULATOR`。 |
+| iOS device arm64 | `ios/device-arm64/libmako_core.a` | SDK 26.5、最低 15.0。C consumer 追加 `-liconv` 交叉链接，标记 `IOS`。 |
+
+移动构建沿用上一节命令。macOS 构建为 `cargo rustc --locked --offline --release -p mako-core --lib --target aarch64-apple-darwin -- -C link-arg=-Wl,-install_name,@rpath/libmako_core.dylib`，使直接链接方可以解析打包后的库路径。
+
+Core 定向验收 263 通过、2 跳过。对交付的 macOS dylib 使用本地流式模型替身，经 C ABI 加载由 `ea608a7` 实际导出的 schema 6，完整快照重导一致。一个进程导入已落盘写操作结果的检查点并退出，另一进程打开同一目录并恢复到模型回答，原写入只执行一次。另验证未审批前宿主取不到写操作、审批后可派发并回填结果、取消等待审批后可继续且工具配对完整。
+
+Desktop 可用 `CAVO_MAKO_CORE_LIBRARY` 指向新包内的 dylib。Mobile 和 Tablet 的制品准备脚本仍固定上一批目录与哈希，接入时应更新到本包清单。FFI 通过符号名调用时，iOS 最终 app 须保留并导出所需静态库入口。应用集成、Android 与 iOS 的设备／模拟器运行与签名，以及其他桌面架构或系统仍待验证。
